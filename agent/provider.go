@@ -116,6 +116,16 @@ type Config struct {
 	RedirectPolicy interface {
 		CheckRedirect(req *http.Request, via []*http.Request) error
 	}
+	// CodexAuthID names where the ChatGPT sign-in (codex-chatgpt) is stored, so
+	// every provider built from it shares one token state and refreshes are
+	// written back there. Empty = the sign-in blob itself identifies it.
+	CodexAuthID string
+	// CodexAuthFile is a file holding the sign-in for the codex-chatgpt format
+	// (ARTEX_CODEX_AUTH_FILE); refreshed tokens are written back to it.
+	CodexAuthFile string
+	// CodexAuthSink persists refreshed sign-in tokens for the codex-chatgpt
+	// format. An interface, like RedirectPolicy, keeps Config comparable.
+	CodexAuthSink CodexAuthSink
 }
 
 // RetryConfig holds the retry parameters that travel with one LLM config. The
@@ -305,6 +315,25 @@ func FromEnv() (Config, bool) {
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
+	case "codex-chatgpt":
+		// A ChatGPT subscription: the key is the sign-in blob (ARTEX_LLM_API_KEY,
+		// or the file named by ARTEX_CODEX_AUTH_FILE, which then also receives
+		// refreshed tokens). The endpoint is fixed; see codex_gateway.go.
+		c.Format = FormatCodexChatGPT
+		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
+		c.CodexAuthFile = strings.TrimSpace(os.Getenv(EnvCodexAuthFile))
+		if c.CodexAuthFile != "" {
+			blob, err := ReadCodexAuthFile(c.CodexAuthFile)
+			if err != nil {
+				slog.Warn("[llm] codex-chatgpt: could not read the sign-in file; the provider stays off", "error", err)
+				return Config{}, false
+			}
+			c.APIKey = blob
+		}
+		c.BaseURL = CodexBackendURL()
+		if c.Model == "" {
+			return Config{}, false
+		}
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
@@ -368,6 +397,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
+	case "codex-chatgpt":
+		// ChatGPT subscription: the endpoint is fixed, so a caller-supplied base
+		// URL is ignored and the sign-in can only ever reach OpenAI's backend.
+		// No default model: the plan's models come from CodexModels.
+		c.Format = FormatCodexChatGPT
+		c.BaseURL = CodexBackendURL()
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
@@ -406,6 +441,8 @@ func (c Config) Provider() string {
 		return "ollama"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
+	case FormatCodexChatGPT:
+		return codexProviderName
 	}
 	return "anthropic"
 }
@@ -476,6 +513,29 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	if wireFormat == FormatCodexChatGPT {
+		// The sign-in lives in the key field; the transport adds it to every
+		// request and keeps it fresh. On the wire this is the Responses format.
+		source, err := codexTokenSourceFor(c)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(c.Model) == "" {
+			return nil, errors.New("codex-chatgpt: no model set; load the plan's models or enter a model ID")
+		}
+		if strings.TrimSpace(baseURL) == "" {
+			baseURL = CodexBackendURL()
+		}
+		qt := client.Transport.(quotaAwareTransport)
+		qt.base = &codexGatewayTransport{base: qt.base, backend: baseURL, source: source,
+			originator: DefaultCodexOriginator, beta: strings.TrimSpace(os.Getenv(EnvCodexOpenAIBeta))}
+		if v := strings.TrimSpace(os.Getenv(EnvCodexOriginator)); v != "" {
+			qt.base.(*codexGatewayTransport).originator = v
+		}
+		client.Transport = qt
+		wireFormat = llm.FormatOpenAIResponses
+		apiKey = codexPlaceholderKey // never the SDK's OPENAI_API_KEY fallback
 	}
 	openAIReasoningNone := c.Format == llm.FormatOpenAI && strings.EqualFold(strings.TrimSpace(c.ReasoningEffort), DefaultOpenAIReasoningEffort)
 	if wireFormat == llm.FormatOpenAI {

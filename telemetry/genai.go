@@ -50,6 +50,8 @@ func ProviderName(f llm.Format) string {
 		return "openai"
 	case "bedrock-gateway":
 		return "aws.bedrock"
+	case "codex-chatgpt":
+		return "openai"
 	default:
 		return string(f)
 	}

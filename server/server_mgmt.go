@@ -2499,6 +2499,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
 				return
 			}
+			if p.Format == codexFormat {
+				writeErr(w, 400, "sign in with ChatGPT again when changing the provider, base URL or proxy")
+				return
+			}
 			if stored.APIKey != "" {
 				writeErr(w, 400, "enter the API key when changing the provider, base URL or proxy; the saved key is only sent over the route it was saved for")
 				return
@@ -2588,10 +2592,33 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	codexHint := ""
+	if p.Format == codexFormat {
+		// The endpoint is fixed; the key is the ChatGPT sign-in from the form,
+		// or the stored one when the form is empty (SaveProfile keeps it).
+		p.BaseURL = agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy).BaseURL
+		key := p.APIKey
+		if key == "" && stored != nil && stored.Format == codexFormat {
+			key = stored.APIKey
+		}
+		if _, err := agent.ParseCodexAuth(key); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if strings.TrimSpace(p.Model) == "" {
+			writeErr(w, 400, "enter a model ID or load the models of your ChatGPT plan")
+			return
+		}
+		codexHint = agent.CodexAuthHint(key)
+	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if codexHint != "" {
+		// Label the profile by its ChatGPT account, not by the tail of the blob.
+		_ = pg.SetLLMProfileKeyHint(id, codexHint)
 	}
 	// Even a standby edit can change the active failover chain.
 	writeJSON(w, 200, map[string]any{
@@ -3143,6 +3170,7 @@ func (s *Server) guardModelConfig(cfg agent.Config) agent.Config {
 	transport.ResponseHeaderTimeout, _ = cfg.ResponseTimeouts()
 	cfg.HTTPTransport = &guardedModelTransport{guard: guard, base: transport, proxy: proxy, checkURL: checkURL}
 	cfg.RedirectPolicy = sameOriginModelRedirects{guard: guard}
+	s.attachCodexAuthSink(&cfg)
 	return cfg
 }
 
@@ -3251,6 +3279,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
+	// A ChatGPT subscription lists its models with the account's sign-in rather
+	// than an API key, under the backend's own response shape.
+	if provider == codexFormat {
+		// The form may leave the base URL empty: the format always uses the
+		// same endpoint, so the stored sign-in is compared with that.
+		if apiKey == "" && storedProfile != nil &&
+			sameLLMRoute(provider, agent.CodexBackendURL(), req.Proxy, storedProfile.Format, storedProfile.BaseURL, storedProfile.Proxy) {
+			apiKey = storedProfile.APIKey
+		}
+		s.pgListCodexModels(w, r, apiKey, strings.TrimSpace(req.Proxy))
+		return
+	}
 	// Ollama serves its model list keyless on the local server: no key gate.
 	if apiKey == "" && provider != "ollama" {
 		msg := "no API Key provided"

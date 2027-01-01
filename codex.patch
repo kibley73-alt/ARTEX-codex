@@ -1,0 +1,4053 @@
+From 38d871af0bb9c109a5a83b78791b17cc4c6634fb Mon Sep 17 00:00:00 2001
+From: Z CLI <noreply@z.ai>
+Date: Thu, 31 Dec 2026 21:35:43 +0800
+Subject: [PATCH] Add ChatGPT / Codex subscription as an LLM provider
+
+A new profile format, codex-chatgpt, runs ARTEX on a ChatGPT subscription
+(Plus, Pro, Business, Enterprise, Edu) through OpenAI's Codex service instead
+of an OpenAI API key.
+
+The subscription backend speaks the OpenAI Responses protocol ARTEX already
+uses, so the add-on only supplies what an API key normally would: a ChatGPT
+sign-in (OAuth device login), token refresh, the account headers, and the
+request shape the backend requires (store=false, stream=true, non-empty
+instructions, list input). Calls that need a single JSON reply (side
+questions, compaction, the dreamer pass) get the stream assembled back into
+JSON. A plan usage limit (429 usage_limit_reached) is reported as an
+exhausted profile so the task router fails over instead of retrying.
+
+Refreshed tokens are written back to where the sign-in is stored: the sealed
+profile row, or the file named by ARTEX_CODEX_AUTH_FILE for an environment
+configured provider. All providers built from one profile share a single
+token state, so a refresh token is never exchanged twice.
+
+The logic lives in new files (agent/codex_gateway.go, server/codex_login.go,
+db/codex_auth.go, the sign-in component); existing files change only by
+hooks keyed on the new format, so other formats are unaffected. One
+migration widens the profile format constraint. docs/codex-subscription.md
+covers installation, use, updating and removal.
+
+Co-Authored-By: Z CLI <noreply@z.ai>
+---
+ .env.example                                  |    9 +
+ agent/codex_gateway.go                        | 1066 ++++++++++++++++
+ agent/codex_gateway_test.go                   | 1089 +++++++++++++++++
+ agent/provider.go                             |   60 +
+ db/codex_auth.go                              |   27 +
+ db/migrations/codex_chatgpt_profiles.sql      |    7 +
+ db/schema.sql                                 |    4 +-
+ docs/codex-subscription.md                    |  389 ++++++
+ server/codex_login.go                         |  173 +++
+ server/codex_login_test.go                    |  425 +++++++
+ server/server.go                              |   14 +
+ server/server_mgmt.go                         |   40 +
+ telemetry/genai.go                            |    2 +
+ .../system/llm/_components/codex-sign-in.tsx  |  199 +++
+ .../llm/_state/codex-subscription.test.mjs    |   60 +
+ .../(main)/system/llm/_state/model-catalog.ts |    2 +-
+ .../llm/_state/profile-sheet.reducer.ts       |   11 +-
+ web/src/app/(main)/system/llm/page.tsx        |   73 +-
+ web/src/lib/api.ts                            |   16 +
+ web/src/lib/types.ts                          |    2 +-
+ 20 files changed, 3640 insertions(+), 28 deletions(-)
+ create mode 100644 agent/codex_gateway.go
+ create mode 100644 agent/codex_gateway_test.go
+ create mode 100644 db/codex_auth.go
+ create mode 100644 db/migrations/codex_chatgpt_profiles.sql
+ create mode 100644 docs/codex-subscription.md
+ create mode 100644 server/codex_login.go
+ create mode 100644 server/codex_login_test.go
+ create mode 100644 web/src/app/(main)/system/llm/_components/codex-sign-in.tsx
+ create mode 100644 web/src/app/(main)/system/llm/_state/codex-subscription.test.mjs
+
+diff --git a/.env.example b/.env.example
+index d38c992..cd675f5 100644
+--- a/.env.example
++++ b/.env.example
+@@ -109,6 +109,15 @@ ARTEX_LLM_BASE_URL=
+ #   X-Tenant-Id: acme'
+ ARTEX_LLM_API_KEY=
+ ARTEX_LLM_CUSTOM_HEADERS=
++# ChatGPT / Codex subscription instead of an API key (the "ChatGPT / Codex
++# subscription" format in the UI; see README-codex-subscription.md). For a
++# profile configured here rather than in the UI:
++#   ARTEX_LLM_PROVIDER=codex-chatgpt
++#   ARTEX_LLM_MODEL=<a model of your plan>
++#   ARTEX_LLM_API_KEY=<the sign-in blob, or the contents of the Codex CLI's ~/.codex/auth.json>
++# ARTEX_CODEX_AUTH_FILE names a file that keeps that sign-in across restarts
++# (refreshed tokens are written back to it); mount it as a volume in Docker.
++# ARTEX_CODEX_AUTH_FILE=
+ ARTEX_LLM_PROXY=
+ # Optional per-process cap on simultaneous model calls per LLM profile (0/off =
+ # unlimited by default; set 1-64 for providers with tight per-key concurrency
+diff --git a/agent/codex_gateway.go b/agent/codex_gateway.go
+new file mode 100644
+index 0000000..3992199
+--- /dev/null
++++ b/agent/codex_gateway.go
+@@ -0,0 +1,1066 @@
++// ChatGPT / Codex subscription as a provider format.
++//
++// A ChatGPT subscription has no API key. The official Codex CLI signs in with
++// ChatGPT (an OAuth device login) and then calls
++// https://chatgpt.com/backend-api/codex with the account's bearer token. This
++// file adds exactly that as a profile format, on top of the OpenAI Responses
++// wire format the SDK already speaks (llm.FormatOpenAIResponses): the
++// transport below supplies the sign-in (tokens, refresh, headers) and shapes
++// each request the way the subscription backend requires. Everything else
++// (profiles, pooling, failover, the connection test) treats it like any other
++// key-bearing format, where the "key" is the sealed sign-in blob.
++//
++// Wire rules of the subscription backend, each enforced by the transport:
++//   - store must be false and stream must be true; a caller that asked for a
++//     non-streaming reply (compaction, side questions) gets the stream
++//     assembled back into one JSON response.
++//   - instructions must be non-empty and input must be a list.
++//   - Authorization carries the OAuth access token, with the account id in
++//     ChatGPT-Account-ID.
++//
++// OpenAI rotates the refresh token on every refresh, so refreshed tokens are
++// written back to where they came from (CodexAuthSink); a sign-in that is
++// never written back stops working after the next restart.
++package agent
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/url"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/Autumn-27/norma/llm"
++	"github.com/Autumn-27/norma/transcript"
++)
++
++// FormatCodexChatGPT is the profile format backed by a ChatGPT subscription.
++const FormatCodexChatGPT llm.Format = "codex-chatgpt"
++
++const (
++	// DefaultCodexIssuer is OpenAI's OAuth issuer (sign-in, token exchange and
++	// refresh). ARTEX_CODEX_ISSUER overrides it.
++	DefaultCodexIssuer = "https://auth.openai.com"
++	// DefaultCodexBackend is the subscription backend; the provider appends
++	// /responses and the model list /models. ARTEX_CODEX_BACKEND_URL overrides it.
++	DefaultCodexBackend = "https://chatgpt.com/backend-api/codex"
++	// codexClientID is the public OAuth client id of the Codex CLI; the
++	// subscription backend accepts tokens issued to it (and to no other client).
++	codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
++	// codexPlaceholderKey is handed to the SDK in place of an API key. The
++	// transport sets the real Authorization header; a concrete value only keeps
++	// the SDK from falling back to OPENAI_API_KEY.
++	codexPlaceholderKey = "codex-chatgpt"
++	// DefaultCodexUserAgent and DefaultCodexOriginator identify this client to
++	// OpenAI. A profile's User-Agent overrides the former; ARTEX_CODEX_ORIGINATOR
++	// the latter.
++	DefaultCodexUserAgent  = "artex-codex/1.0"
++	DefaultCodexOriginator = "artex"
++	// codexFallbackInstructions is sent when a request carries no system prompt;
++	// the backend rejects an empty instructions field.
++	codexFallbackInstructions = "You are a helpful assistant."
++	// codexLoginTimeout bounds a device login; OpenAI expires the code after
++	// 15 minutes.
++	codexLoginTimeout = 15 * time.Minute
++	// codexAuthCallTimeout bounds one call to the OAuth issuer.
++	codexAuthCallTimeout = 45 * time.Second
++	// codexRefreshSkew refreshes an access token this long before it expires.
++	codexRefreshSkew = 2 * time.Minute
++	// codexMaxStreamBytes bounds a stream assembled into one JSON response,
++	// matching the SDK's own cap on a non-streaming body.
++	codexMaxStreamBytes = 64 << 20
++)
++
++// EnvCodexIssuer / EnvCodexBackendURL / EnvCodexOriginator / EnvCodexOpenAIBeta
++// are operator overrides for the endpoints and identifiers above. They exist
++// so a change on OpenAI's side can be followed without a code change; the
++// OpenAI-Beta header is not sent unless its value is set.
++const (
++	EnvCodexIssuer       = "ARTEX_CODEX_ISSUER"
++	EnvCodexBackendURL   = "ARTEX_CODEX_BACKEND_URL"
++	EnvCodexOriginator   = "ARTEX_CODEX_ORIGINATOR"
++	EnvCodexOpenAIBeta   = "ARTEX_CODEX_OPENAI_BETA"
++	EnvCodexAuthFile     = "ARTEX_CODEX_AUTH_FILE"
++	codexAuthFilePerm    = 0o600
++	codexProviderName    = "codex-chatgpt"
++	codexModelsClientVer = "0.0.0"
++)
++
++// ErrCodexSignInRequired reports a sign-in that OpenAI no longer accepts (the
++// refresh token was revoked or rotated elsewhere). The user must sign in again.
++var ErrCodexSignInRequired = errors.New("ChatGPT sign-in is no longer valid; sign in with ChatGPT again")
++
++// CodexIssuer returns the OAuth issuer for sign-in, exchange and refresh.
++func CodexIssuer() string {
++	if v := strings.TrimRight(strings.TrimSpace(os.Getenv(EnvCodexIssuer)), "/"); v != "" {
++		return v
++	}
++	return DefaultCodexIssuer
++}
++
++// CodexBackendURL returns the subscription backend base URL (no trailing slash).
++func CodexBackendURL() string {
++	if v := strings.TrimRight(strings.TrimSpace(os.Getenv(EnvCodexBackendURL)), "/"); v != "" {
++		return v
++	}
++	return DefaultCodexBackend
++}
++
++// CodexAuth is the ChatGPT sign-in stored for a profile. Its JSON form is what
++// the profile's key field holds (sealed at rest like an API key). It accepts
++// the Codex CLI's ~/.codex/auth.json as input, so a sign-in made there can be
++// pasted instead of repeating the device login.
++type CodexAuth struct {
++	AuthMode     string `json:"auth_mode"`
++	AccessToken  string `json:"access_token"`
++	RefreshToken string `json:"refresh_token"`
++	IDToken      string `json:"id_token,omitempty"`
++	AccountID    string `json:"account_id,omitempty"`
++	Email        string `json:"email,omitempty"`
++	// ExpiresAt is the access token's expiry (unix seconds); 0 = unknown, in
++	// which case the token is refreshed only after the backend rejects it.
++	ExpiresAt int64 `json:"expires_at,omitempty"`
++	// SavedAt is when this blob was written (unix seconds). Two token states
++	// for one profile are reconciled by it: the newer wins.
++	SavedAt int64 `json:"saved_at,omitempty"`
++}
++
++// Blob is the compact JSON stored in the key field.
++func (a CodexAuth) Blob() (string, error) {
++	raw, err := json.Marshal(a)
++	if err != nil {
++		return "", err
++	}
++	return string(raw), nil
++}
++
++// expired reports whether the access token is due for a refresh.
++func (a CodexAuth) expired(now time.Time) bool {
++	return a.ExpiresAt > 0 && now.Add(codexRefreshSkew).Unix() >= a.ExpiresAt
++}
++
++// ParseCodexAuth reads a sign-in blob from either ARTEX's own JSON or the
++// Codex CLI's auth.json. The access token's claims fill in the account id,
++// email and expiry when the input does not carry them; the signature is not
++// verified because these values only schedule refreshes and label the profile —
++// OpenAI's backend decides what the token is worth.
++func ParseCodexAuth(raw string) (CodexAuth, error) {
++	raw = strings.TrimSpace(raw)
++	if raw == "" {
++		return CodexAuth{}, errors.New("no ChatGPT sign-in: sign in with ChatGPT first")
++	}
++	if raw[0] != '{' {
++		return CodexAuth{}, errors.New("the ChatGPT sign-in data is not a JSON object (paste the sign-in blob or the Codex CLI's auth.json)")
++	}
++	var doc struct {
++		CodexAuth
++		LastRefresh string `json:"last_refresh"`
++		// Codex CLI auth.json nests the tokens.
++		Tokens *CodexAuth `json:"tokens"`
++	}
++	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
++		return CodexAuth{}, errors.New("the ChatGPT sign-in data is not valid JSON")
++	}
++	a := doc.CodexAuth
++	if doc.Tokens != nil {
++		a = *doc.Tokens
++	}
++	if a.AccessToken == "" && a.RefreshToken == "" {
++		return CodexAuth{}, errors.New("the ChatGPT sign-in data has no tokens; sign in with ChatGPT again")
++	}
++	if a.AccountID == "" || a.Email == "" || a.ExpiresAt == 0 {
++		claims := jwtClaims(a.AccessToken)
++		if len(claims) == 0 {
++			claims = jwtClaims(a.IDToken)
++		}
++		if a.AccountID == "" {
++			a.AccountID, _ = claims["chatgpt_account_id"].(string)
++		}
++		if a.Email == "" {
++			a.Email, _ = claims["email"].(string)
++		}
++		if a.ExpiresAt == 0 {
++			if exp, ok := claims["exp"].(float64); ok && exp > 0 {
++				a.ExpiresAt = int64(exp)
++			}
++		}
++	}
++	if a.SavedAt == 0 && doc.LastRefresh != "" {
++		if t, err := time.Parse(time.RFC3339, doc.LastRefresh); err == nil {
++			a.SavedAt = t.Unix()
++		}
++	}
++	a.AuthMode = "chatgpt"
++	return a, nil
++}
++
++// CodexAuthHint labels a stored sign-in for the UI without revealing tokens.
++func CodexAuthHint(raw string) string {
++	a, err := ParseCodexAuth(raw)
++	if err != nil {
++		return "ChatGPT sign-in"
++	}
++	switch {
++	case a.Email != "":
++		return "ChatGPT sign-in · " + a.Email
++	case a.AccountID != "":
++		return "ChatGPT sign-in · account " + a.AccountID
++	default:
++		return "ChatGPT sign-in"
++	}
++}
++
++// jwtClaims decodes a JWT's payload. Malformed input yields nil.
++func jwtClaims(token string) map[string]any {
++	parts := strings.Split(token, ".")
++	if len(parts) != 3 || parts[1] == "" {
++		return nil
++	}
++	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
++	if err != nil {
++		if payload, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(parts[1], "=")); err != nil {
++			return nil
++		}
++	}
++	var claims map[string]any
++	if json.Unmarshal(payload, &claims) != nil {
++		return nil
++	}
++	return claims
++}
++
++// CodexAuthSink persists refreshed tokens where the sign-in came from.
++// expectRefreshToken is the token that was exchanged; a sink may skip the
++// write when the stored sign-in was replaced by a different one in the meantime.
++type CodexAuthSink interface {
++	SaveCodexAuth(expectRefreshToken, blob string) error
++}
++
++// ReadCodexAuthFile reads a sign-in kept in a file (ARTEX_CODEX_AUTH_FILE).
++func ReadCodexAuthFile(path string) (string, error) {
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return "", err
++	}
++	return strings.TrimSpace(string(raw)), nil
++}
++
++// codexFileSink keeps a sign-in file current across restarts. The write is
++// atomic and owner-only; the file is ARTEX's own store and must not be the
++// Codex CLI's auth.json, which that CLI rewrites independently.
++type codexFileSink struct{ path string }
++
++func (s codexFileSink) SaveCodexAuth(expect, blob string) error {
++	if current, err := ReadCodexAuthFile(s.path); err == nil {
++		if a, err := ParseCodexAuth(current); err == nil && a.RefreshToken != expect {
++			slog.Info("codex-chatgpt: sign-in file was replaced by a newer sign-in; keeping it")
++			return nil
++		}
++	}
++	tmp := s.path + ".tmp"
++	if err := os.WriteFile(tmp, []byte(blob+"\n"), codexAuthFilePerm); err != nil {
++		return err
++	}
++	if err := os.Chmod(tmp, codexAuthFilePerm); err != nil {
++		_ = os.Remove(tmp)
++		return err
++	}
++	return os.Rename(tmp, s.path)
++}
++
++// ---- OAuth: device login and refresh ----
++
++// CodexLogin is a pending device login shown to the user.
++type CodexLogin struct {
++	LoginURL     string `json:"login_url"`
++	UserCode     string `json:"user_code"`
++	DeviceAuthID string `json:"device_auth_id"`
++	Interval     int    `json:"interval"`
++	ExpiresIn    int    `json:"expires_in"`
++}
++
++type codexTokenResponse struct {
++	AccessToken  string `json:"access_token"`
++	RefreshToken string `json:"refresh_token"`
++	IDToken      string `json:"id_token"`
++	ExpiresIn    int64  `json:"expires_in"`
++	// Only the device-login poll carries the authorization code and its PKCE pair.
++	AuthorizationCode string `json:"authorization_code"`
++	CodeVerifier      string `json:"code_verifier"`
++}
++
++// codexAuthClient returns the HTTP client for calls to the OAuth issuer and,
++// in the absence of a guarded transport, the backend. A caller-supplied base
++// transport (the server's model URL guard) is used as is; otherwise the
++// profile's proxy applies, with no fallback to the *_PROXY environment.
++func (c Config) codexAuthClient() (*http.Client, error) {
++	client, err := c.quotaAwareHTTPClient("")
++	if err != nil {
++		return nil, err
++	}
++	return &http.Client{Transport: client.Transport, Timeout: codexAuthCallTimeout}, nil
++}
++
++// codexPostForm posts a form to the issuer's token endpoint. Error text never
++// echoes the request (it carries refresh tokens or codes).
++func codexPostForm(ctx context.Context, client *http.Client, endpoint string, form url.Values) (codexTokenResponse, error) {
++	var out codexTokenResponse
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
++	if err != nil {
++		return out, errors.New("codex-chatgpt: invalid OAuth endpoint " + strconv.Quote(endpoint))
++	}
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	req.Header.Set("User-Agent", DefaultCodexUserAgent)
++	resp, err := client.Do(req)
++	if err != nil {
++		if ctx.Err() != nil {
++			return out, ctx.Err()
++		}
++		return out, fmt.Errorf("codex-chatgpt: could not reach the ChatGPT sign-in server: %w", err)
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++		return out, codexOAuthError(resp.StatusCode, body)
++	}
++	if err := json.Unmarshal(body, &out); err != nil {
++		return out, errors.New("codex-chatgpt: the ChatGPT sign-in server returned an unexpected response")
++	}
++	return out, nil
++}
++
++// codexOAuthError turns a token-endpoint rejection into a user-facing error.
++// A revoked or rotated refresh token (invalid_grant) is reported as
++// ErrCodexSignInRequired so the UI can ask for a new sign-in.
++func codexOAuthError(status int, body []byte) error {
++	var doc struct {
++		Error            string `json:"error"`
++		ErrorDescription string `json:"error_description"`
++		Detail           string `json:"detail"`
++		Message          string `json:"message"`
++	}
++	_ = json.Unmarshal(body, &doc)
++	code := strings.TrimSpace(doc.Error)
++	desc := strings.TrimSpace(doc.ErrorDescription)
++	if desc == "" {
++		desc = strings.TrimSpace(doc.Detail)
++	}
++	if desc == "" {
++		desc = strings.TrimSpace(doc.Message)
++	}
++	if code == "invalid_grant" || strings.Contains(strings.ToLower(desc), "refresh token") && status == http.StatusBadRequest {
++		return fmt.Errorf("%w (HTTP %d)", ErrCodexSignInRequired, status)
++	}
++	msg := fmt.Sprintf("codex-chatgpt: the ChatGPT sign-in server answered HTTP %d", status)
++	if code != "" || desc != "" {
++		msg += ": " + strings.TrimSpace(code+" "+desc)
++	}
++	return errors.New(msg)
++}
++
++// CodexAuthClient is the HTTP client used for a device login: through the
++// given transport (the server's model URL guard), via the optional proxy.
++func CodexAuthClient(base http.RoundTripper, proxy string) (*http.Client, error) {
++	return Config{HTTPTransport: base, Proxy: proxy}.codexAuthClient()
++}
++
++// StartCodexLogin requests a device code from OpenAI. The user opens LoginURL,
++// signs in and enters UserCode; PollCodexLogin completes the sign-in.
++func StartCodexLogin(ctx context.Context, client *http.Client) (CodexLogin, error) {
++	var login CodexLogin
++	api := CodexIssuer() + "/api/accounts"
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, api+"/deviceauth/usercode",
++		strings.NewReader(`{"client_id":"`+codexClientID+`"}`))
++	if err != nil {
++		return login, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("User-Agent", DefaultCodexUserAgent)
++	resp, err := client.Do(req)
++	if err != nil {
++		if ctx.Err() != nil {
++			return login, ctx.Err()
++		}
++		return login, fmt.Errorf("codex-chatgpt: could not reach the ChatGPT sign-in server: %w", err)
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if resp.StatusCode == http.StatusNotFound {
++		return login, errors.New("codex-chatgpt: device sign-in is not available for this ChatGPT account; paste the Codex CLI's auth.json instead")
++	}
++	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++		return login, fmt.Errorf("codex-chatgpt: the ChatGPT sign-in server answered HTTP %d", resp.StatusCode)
++	}
++	var doc struct {
++		DeviceAuthID string `json:"device_auth_id"`
++		UserCode     string `json:"user_code"`
++		Interval     any    `json:"interval"`
++	}
++	if err := json.Unmarshal(body, &doc); err != nil || doc.DeviceAuthID == "" || doc.UserCode == "" {
++		return login, errors.New("codex-chatgpt: the ChatGPT sign-in server returned an unexpected response")
++	}
++	login = CodexLogin{
++		LoginURL:     CodexIssuer() + "/codex/device",
++		UserCode:     doc.UserCode,
++		DeviceAuthID: doc.DeviceAuthID,
++		Interval:     5,
++		ExpiresIn:    int(codexLoginTimeout / time.Second),
++	}
++	switch v := doc.Interval.(type) {
++	case string:
++		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
++			login.Interval = n
++		}
++	case float64:
++		if v > 0 {
++			login.Interval = int(v)
++		}
++	}
++	if login.Interval < 1 {
++		login.Interval = 1
++	}
++	return login, nil
++}
++
++// PollCodexLogin asks OpenAI whether the user finished the device login. It
++// returns the sign-in blob once, or pending=true while the user has not signed
++// in yet. A pending login is not an error: the UI polls again after Interval.
++func PollCodexLogin(ctx context.Context, client *http.Client, deviceAuthID, userCode string) (blob string, pending bool, err error) {
++	deviceAuthID, userCode = strings.TrimSpace(deviceAuthID), strings.TrimSpace(userCode)
++	if deviceAuthID == "" || userCode == "" {
++		return "", false, errors.New("codex-chatgpt: no sign-in is in progress; start the sign-in again")
++	}
++	api := CodexIssuer() + "/api/accounts"
++	payload, _ := json.Marshal(map[string]string{"device_auth_id": deviceAuthID, "user_code": userCode})
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, api+"/deviceauth/token", bytes.NewReader(payload))
++	if err != nil {
++		return "", false, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("User-Agent", DefaultCodexUserAgent)
++	resp, err := client.Do(req)
++	if err != nil {
++		if ctx.Err() != nil {
++			return "", false, ctx.Err()
++		}
++		return "", false, fmt.Errorf("codex-chatgpt: could not reach the ChatGPT sign-in server: %w", err)
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	// OpenAI answers 403/404 until the user has entered the code.
++	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
++		return "", true, nil
++	}
++	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++		return "", false, fmt.Errorf("codex-chatgpt: the ChatGPT sign-in server answered HTTP %d", resp.StatusCode)
++	}
++	var code codexTokenResponse
++	if err := json.Unmarshal(body, &code); err != nil || code.AuthorizationCode == "" {
++		return "", false, errors.New("codex-chatgpt: the ChatGPT sign-in server returned an unexpected response")
++	}
++	form := url.Values{
++		"grant_type":    {"authorization_code"},
++		"client_id":     {codexClientID},
++		"code":          {code.AuthorizationCode},
++		"redirect_uri":  {CodexIssuer() + "/deviceauth/callback"},
++		"code_verifier": {code.CodeVerifier},
++	}
++	tokens, err := codexPostForm(ctx, client, CodexIssuer()+"/oauth/token", form)
++	if err != nil {
++		return "", false, err
++	}
++	if tokens.AccessToken == "" {
++		return "", false, errors.New("codex-chatgpt: the ChatGPT sign-in did not return an access token; sign in again")
++	}
++	now := time.Now()
++	auth := CodexAuth{AuthMode: "chatgpt", AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken,
++		IDToken: tokens.IDToken, ExpiresAt: tokenExpiry(now, tokens.ExpiresIn), SavedAt: now.Unix()}
++	// Normalize through the parser so claims (account id, email) are filled.
++	stored, err := json.Marshal(map[string]any{
++		"access_token": auth.AccessToken, "refresh_token": auth.RefreshToken, "id_token": auth.IDToken,
++		"expires_at": auth.ExpiresAt, "saved_at": auth.SavedAt,
++	})
++	if err != nil {
++		return "", false, err
++	}
++	parsed, err := ParseCodexAuth(string(stored))
++	if err != nil {
++		return "", false, err
++	}
++	blob, err = parsed.Blob()
++	return blob, false, err
++}
++
++func tokenExpiry(now time.Time, expiresIn int64) int64 {
++	if expiresIn <= 0 {
++		return 0
++	}
++	return now.Add(time.Duration(expiresIn) * time.Second).Unix()
++}
++
++// refreshCodexToken exchanges a refresh token for new tokens. Fields OpenAI
++// leaves out keep their previous value.
++func refreshCodexToken(ctx context.Context, client *http.Client, prev CodexAuth) (CodexAuth, error) {
++	if prev.RefreshToken == "" {
++		return CodexAuth{}, ErrCodexSignInRequired
++	}
++	ctx, cancel := context.WithTimeout(ctx, codexAuthCallTimeout)
++	defer cancel()
++	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {codexClientID}, "refresh_token": {prev.RefreshToken}}
++	tokens, err := codexPostForm(ctx, client, CodexIssuer()+"/oauth/token", form)
++	if err != nil {
++		return CodexAuth{}, err
++	}
++	next := prev
++	if tokens.AccessToken != "" {
++		next.AccessToken = tokens.AccessToken
++	}
++	if tokens.RefreshToken != "" {
++		next.RefreshToken = tokens.RefreshToken
++	}
++	if tokens.IDToken != "" {
++		next.IDToken = tokens.IDToken
++		if next.AccountID == "" {
++			next.AccountID, _ = jwtClaims(tokens.IDToken)["chatgpt_account_id"].(string)
++		}
++	}
++	now := time.Now()
++	next.ExpiresAt = tokenExpiry(now, tokens.ExpiresIn)
++	if next.ExpiresAt == 0 {
++		if exp, ok := jwtClaims(next.AccessToken)["exp"].(float64); ok {
++			next.ExpiresAt = int64(exp)
++		}
++	}
++	next.SavedAt = now.Unix()
++	return next, nil
++}
++
++// ---- shared token state ----
++
++// codexTokenSource holds the current tokens for one sign-in. Every provider
++// built from the same profile shares one source (codexSources), so planner,
++// workers and background passes never refresh the same token twice — the
++// second refresh would present a refresh token OpenAI has already rotated.
++type codexTokenSource struct {
++	mu     sync.Mutex
++	auth   CodexAuth
++	client *http.Client
++	sink   CodexAuthSink
++}
++
++var codexSources sync.Map // identity string -> *codexTokenSource
++
++// token returns a valid access token. stale, when non-empty, is a token the
++// backend just rejected; a token another request already replaced is returned
++// without another refresh.
++func (s *codexTokenSource) token(ctx context.Context, stale string) (string, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if stale != "" && s.auth.AccessToken != "" && s.auth.AccessToken != stale {
++		return s.auth.AccessToken, nil
++	}
++	if stale == "" && s.auth.AccessToken != "" && !s.auth.expired(time.Now()) {
++		return s.auth.AccessToken, nil
++	}
++	prev := s.auth
++	next, err := refreshCodexToken(ctx, s.client, prev)
++	if err != nil {
++		return "", err
++	}
++	s.auth = next
++	if s.sink != nil {
++		blob, err := next.Blob()
++		if err == nil {
++			if err := s.sink.SaveCodexAuth(prev.RefreshToken, blob); err != nil {
++				// The sign-in still works until the next restart; say so, never the tokens.
++				slog.Warn("codex-chatgpt: refreshed sign-in could not be saved; a restart needs a new sign-in", "error", err)
++			}
++		}
++	}
++	return next.AccessToken, nil
++}
++
++// accountID is the ChatGPT account of the current sign-in ("" when unknown).
++func (s *codexTokenSource) accountID() string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.auth.AccountID
++}
++
++// codexTokenSourceFor returns the shared source for a config, adopting the
++// config's sign-in when it is newer than what the source holds (the user
++// signed in again) and keeping the source's tokens otherwise (they were
++// refreshed since the stored blob was read).
++func codexTokenSourceFor(c Config) (*codexTokenSource, error) {
++	auth, err := ParseCodexAuth(c.APIKey)
++	if err != nil {
++		return nil, err
++	}
++	client, err := c.codexAuthClient()
++	if err != nil {
++		return nil, err
++	}
++	sink := c.CodexAuthSink
++	identity := strings.TrimSpace(c.CodexAuthID)
++	if path := strings.TrimSpace(c.CodexAuthFile); path != "" {
++		sink = codexFileSink{path: path}
++		if identity == "" {
++			identity = "file:" + path
++		}
++	}
++	if identity == "" {
++		sum := sha256.Sum256([]byte(auth.RefreshToken + "\x00" + auth.AccessToken))
++		identity = "key:" + hex.EncodeToString(sum[:])
++	}
++	fresh := &codexTokenSource{auth: auth, client: client, sink: sink}
++	src := fresh
++	if actual, loaded := codexSources.LoadOrStore(identity, fresh); loaded {
++		src = actual.(*codexTokenSource)
++		src.mu.Lock()
++		if auth.SavedAt >= src.auth.SavedAt && auth.RefreshToken != src.auth.RefreshToken {
++			src.auth, src.client, src.sink = auth, client, sink
++		}
++		src.mu.Unlock()
++	}
++	return src, nil
++}
++
++// resetCodexSourcesForTest drops every shared token state.
++func resetCodexSourcesForTest() { codexSources.Clear() }
++
++// ---- request shaping ----
++
++// normalizeCodexRequest applies the subscription backend's rules to a
++// Responses request body. The second result says whether the caller asked for
++// a stream; when it did not, the reply stream is assembled into JSON.
++func normalizeCodexRequest(raw []byte) ([]byte, bool, error) {
++	var body map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
++		return nil, false, errors.New("codex-chatgpt: request is not a JSON object")
++	}
++	clientStreams := false
++	var streamFlag struct {
++		Stream bool `json:"stream"`
++	}
++	if json.Unmarshal(raw, &streamFlag) == nil {
++		clientStreams = streamFlag.Stream
++	}
++	body["store"] = json.RawMessage("false")
++	body["stream"] = json.RawMessage("true")
++	if instructions, ok := body["instructions"]; !ok || codexBlankJSON(instructions) {
++		body["instructions"] = json.RawMessage(strconv.Quote(codexFallbackInstructions))
++	}
++	if input, ok := body["input"]; !ok || codexBlankJSON(input) {
++		body["input"] = json.RawMessage("[]")
++	}
++	out, err := json.Marshal(body)
++	if err != nil {
++		return nil, false, err
++	}
++	return out, clientStreams, nil
++}
++
++// isEmptyJSON reports a missing, null or blank-string value.
++func codexBlankJSON(raw json.RawMessage) bool {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
++		return true
++	}
++	var s string
++	if json.Unmarshal(trimmed, &s) == nil {
++		return strings.TrimSpace(s) == ""
++	}
++	return false
++}
++
++// codexGatewayTransport sends Responses requests to the subscription backend
++// with the account's sign-in. It sits inside the quota-aware layer, which
++// therefore still records and classifies the backend's final response.
++type codexGatewayTransport struct {
++	base       http.RoundTripper
++	backend    string
++	source     *codexTokenSource
++	originator string
++	beta       string
++}
++
++func (t *codexGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	if req.Method != http.MethodPost || !strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/responses") {
++		return t.base.RoundTrip(req)
++	}
++	if req.Body == nil {
++		return nil, errors.New("codex-chatgpt: request has no body")
++	}
++	raw, err := io.ReadAll(req.Body)
++	_ = req.Body.Close()
++	if err != nil {
++		return nil, fmt.Errorf("codex-chatgpt: read request: %w", err)
++	}
++	body, clientStreams, err := normalizeCodexRequest(raw)
++	if err != nil {
++		return nil, err
++	}
++	// A sign-in problem is answered, not raised: the SDK retries transport
++	// errors, and no retry can fix a refresh token OpenAI no longer accepts.
++	token, err := t.source.token(req.Context(), "")
++	if err != nil {
++		return codexAuthFailureResponse(req, err), nil
++	}
++	resp, err := t.send(req, body, token)
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode == http.StatusUnauthorized {
++		discardBody(resp)
++		// The token expired ahead of its claims, or was revoked: refresh once.
++		if token, err = t.source.token(req.Context(), token); err != nil {
++			return codexAuthFailureResponse(req, err), nil
++		}
++		if resp, err = t.send(req, body, token); err != nil {
++			return nil, err
++		}
++		if resp.StatusCode == http.StatusUnauthorized {
++			discardBody(resp)
++			return codexAuthFailureResponse(req, errRejectedSignIn), nil
++		}
++	}
++	resp = codexUsageLimitResponse(resp)
++	if !clientStreams {
++		return codexStreamToJSON(req, resp)
++	}
++	return resp, nil
++}
++
++func discardBody(resp *http.Response) {
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
++	_ = resp.Body.Close()
++}
++
++// send performs one POST /responses with the given access token.
++func (t *codexGatewayTransport) send(req *http.Request, body []byte, token string) (*http.Response, error) {
++	out, err := http.NewRequestWithContext(req.Context(), http.MethodPost, t.backend+"/responses", bytes.NewReader(body))
++	if err != nil {
++		return nil, err
++	}
++	for name, values := range req.Header {
++		switch strings.ToLower(name) {
++		case "authorization", "chatgpt-account-id", "proxy-authorization":
++			continue
++		}
++		out.Header[name] = append([]string(nil), values...)
++	}
++	out.Header.Set("Content-Type", "application/json")
++	out.Header.Set("Accept", "text/event-stream")
++	out.Header.Set("Authorization", "Bearer "+token)
++	if account := t.source.accountID(); account != "" {
++		out.Header.Set("ChatGPT-Account-ID", account)
++	}
++	if out.Header.Get("User-Agent") == "" {
++		out.Header.Set("User-Agent", DefaultCodexUserAgent)
++	}
++	if t.originator != "" {
++		out.Header.Set("originator", t.originator)
++	}
++	if t.beta != "" {
++		out.Header.Set("OpenAI-Beta", t.beta)
++	}
++	if out.Header.Get("session_id") == "" {
++		session := transcript.SessionIDFrom(req.Context())
++		if session == "" {
++			session = transcript.NewSessionID()
++		}
++		out.Header.Set("session_id", session)
++	}
++	return t.base.RoundTrip(out)
++}
++
++// errRejectedSignIn is the failure of a sign-in the backend rejected twice.
++var errRejectedSignIn = fmt.Errorf("%w (the ChatGPT backend answered HTTP 401)", ErrCodexSignInRequired)
++
++// codexAuthFailureResponse turns a refresh failure into the response the SDK
++// and the task router already understand: 401 when the sign-in itself is no
++// longer valid (no retry, the profile needs a new sign-in), 503 when the
++// sign-in server could not be reached (retryable, like any outage).
++func codexAuthFailureResponse(req *http.Request, err error) *http.Response {
++	status, code := http.StatusServiceUnavailable, "codex_signin_unavailable"
++	if errors.Is(err, ErrCodexSignInRequired) {
++		status, code = http.StatusUnauthorized, "codex_signin_required"
++	}
++	msg := strings.TrimPrefix(err.Error(), "codex-chatgpt: ")
++	return codexJSONResponse(req, status, map[string]any{"error": map[string]string{"type": code, "message": "codex-chatgpt: " + msg}})
++}
++
++// codexUsageLimitResponse maps a plan usage limit (429 usage_limit_reached,
++// which resets after hours) onto 402, the status the quota-aware layer and
++// the task router already treat as "this profile is spent, fail over" instead
++// of retrying a limit that no retry can lift. Other 429s are left alone.
++func codexUsageLimitResponse(resp *http.Response) *http.Response {
++	if resp.StatusCode != http.StatusTooManyRequests {
++		return resp
++	}
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	_ = resp.Body.Close()
++	resp.Body = io.NopCloser(bytes.NewReader(body))
++	resp.ContentLength = int64(len(body))
++	if bytes.Contains(bytes.ToLower(body), []byte("usage_limit_reached")) {
++		resp.StatusCode = http.StatusPaymentRequired
++		resp.Status = "402 Payment Required"
++	}
++	return resp
++}
++
++// codexStreamToJSON turns a completed SSE stream into the single JSON response
++// a non-streaming caller expects: the `response` object of the terminal
++// event, which is exactly what POST /responses returns without stream. A
++// failed stream becomes an HTTP 500 whose body carries the backend's error,
++// matching how the SDK reports a non-200.
++func codexStreamToJSON(req *http.Request, resp *http.Response) (*http.Response, error) {
++	if resp.StatusCode != http.StatusOK {
++		return resp, nil
++	}
++	raw, err := io.ReadAll(io.LimitReader(resp.Body, codexMaxStreamBytes+1))
++	_ = resp.Body.Close()
++	if err != nil {
++		return nil, fmt.Errorf("codex-chatgpt: read response stream: %w", err)
++	}
++	if len(raw) > codexMaxStreamBytes {
++		return nil, errors.New("codex-chatgpt: response stream exceeds the size limit")
++	}
++	final, failure := codexTerminalResponse(raw)
++	if failure != "" {
++		return codexJSONResponse(req, http.StatusInternalServerError, map[string]any{"error": map[string]string{"message": failure}}), nil
++	}
++	if len(final) == 0 {
++		return codexJSONResponse(req, http.StatusBadGateway, map[string]any{"error": map[string]string{"message": "the response stream ended without a completed response"}}), nil
++	}
++	return codexJSONResponse(req, http.StatusOK, json.RawMessage(final)), nil
++}
++
++// extractObjectField returns the raw JSON value of a top-level object field,
++// so the assembled response is byte-for-byte what the backend sent.
++func extractObjectField(object, field string) string {
++	dec := json.NewDecoder(strings.NewReader(object))
++	if tok, err := dec.Token(); err != nil {
++		return ""
++	} else if d, ok := tok.(json.Delim); !ok || d != '{' {
++		return ""
++	}
++	for dec.More() {
++		tok, err := dec.Token()
++		if err != nil {
++			return ""
++		}
++		key, _ := tok.(string)
++		var raw json.RawMessage
++		if err := dec.Decode(&raw); err != nil {
++			return ""
++		}
++		if key == field {
++			return string(raw)
++		}
++	}
++	return ""
++}
++
++func codexJSONResponse(req *http.Request, status int, payload any) *http.Response {
++	body, err := json.Marshal(payload)
++	if err != nil {
++		status, body = http.StatusInternalServerError, []byte(`{"error":{"message":"codex-chatgpt: could not encode the response"}}`)
++	}
++	header := http.Header{}
++	header.Set("Content-Type", "application/json")
++	return &http.Response{
++		StatusCode:    status,
++		Status:        strconv.Itoa(status) + " " + http.StatusText(status),
++		Header:        header,
++		Body:          io.NopCloser(bytes.NewReader(body)),
++		ContentLength: int64(len(body)),
++		Request:       req,
++	}
++}
++
++// codexTerminalResponse scans an SSE body for the terminal event. It returns
++// the final `response` object, or the message of a failure event.
++func codexTerminalResponse(raw []byte) (final []byte, failure string) {
++	var data []string
++	flush := func() {
++		if len(data) == 0 {
++			return
++		}
++		payload := strings.Join(data, "\n")
++		data = nil
++		var frame struct {
++			Type     string `json:"type"`
++			Response *struct {
++				Error *struct {
++					Message string `json:"message"`
++				} `json:"error"`
++			} `json:"response"`
++			// response.failed carries the error under response; the error
++			// event carries it at the top level.
++			Error *struct {
++				Message string `json:"message"`
++			} `json:"error"`
++		}
++		if json.Unmarshal([]byte(payload), &frame) != nil {
++			return
++		}
++		switch frame.Type {
++		case "response.completed", "response.incomplete":
++			if i := strings.Index(payload, `"response"`); i >= 0 {
++				final = json.RawMessage(extractObjectField(payload, "response"))
++			}
++		case "response.failed", "error":
++			failure = "the ChatGPT backend reported a stream error"
++			switch {
++			case frame.Error != nil && strings.TrimSpace(frame.Error.Message) != "":
++				failure = frame.Error.Message
++			case frame.Response.Error != nil && strings.TrimSpace(frame.Response.Error.Message) != "":
++				failure = frame.Response.Error.Message
++			}
++		}
++	}
++	sc := bufio.NewScanner(bytes.NewReader(raw))
++	sc.Buffer(make([]byte, 0, 64<<10), codexMaxStreamBytes)
++	for sc.Scan() {
++		line := sc.Text()
++		switch {
++		case line == "":
++			flush()
++		case strings.HasPrefix(line, "data:"):
++			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
++		}
++	}
++	flush()
++	return final, failure
++}
++
++// ---- model list ----
++
++// CodexModelLimits is what the backend publishes for one model.
++type CodexModelLimits struct {
++	ContextWindow   int `json:"context_window,omitempty"`
++	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
++}
++
++// CodexModels lists the models the signed-in ChatGPT plan may use.
++func (c Config) CodexModels(ctx context.Context) ([]string, map[string]CodexModelLimits, error) {
++	source, err := codexTokenSourceFor(c)
++	if err != nil {
++		return nil, nil, err
++	}
++	backend := CodexBackendURL()
++	fetch := func(token string) (*http.Response, error) {
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, backend+"/models?client_version="+codexModelsClientVer, nil)
++		if err != nil {
++			return nil, err
++		}
++		req.Header.Set("Accept", "application/json")
++		req.Header.Set("Authorization", "Bearer "+token)
++		req.Header.Set("User-Agent", DefaultCodexUserAgent)
++		if originator := strings.TrimSpace(os.Getenv(EnvCodexOriginator)); originator != "" {
++			req.Header.Set("originator", originator)
++		} else {
++			req.Header.Set("originator", DefaultCodexOriginator)
++		}
++		if account := source.accountID(); account != "" {
++			req.Header.Set("ChatGPT-Account-ID", account)
++		}
++		return source.client.Do(req)
++	}
++	token, err := source.token(ctx, "")
++	if err != nil {
++		return nil, nil, err
++	}
++	resp, err := fetch(token)
++	if err != nil {
++		return nil, nil, fmt.Errorf("codex-chatgpt: could not reach the ChatGPT backend: %w", err)
++	}
++	if resp.StatusCode == http.StatusUnauthorized {
++		discardBody(resp)
++		if token, err = source.token(ctx, token); err != nil {
++			return nil, nil, err
++		}
++		if resp, err = fetch(token); err != nil {
++			return nil, nil, err
++		}
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
++	if resp.StatusCode != http.StatusOK {
++		return nil, nil, fmt.Errorf("codex-chatgpt: the ChatGPT backend answered HTTP %d", resp.StatusCode)
++	}
++	return parseCodexModels(body)
++}
++
++// parseCodexModels reads the backend's {"models":[{"slug":...}]} list; the
++// OpenAI shape {"data":[{"id":...}]} is accepted for gateways that proxy it.
++func parseCodexModels(raw []byte) ([]string, map[string]CodexModelLimits, error) {
++	var doc struct {
++		Models []struct {
++			Slug            string `json:"slug"`
++			ID              string `json:"id"`
++			ContextWindow   int64  `json:"context_window"`
++			MaxOutputTokens int64  `json:"max_output_tokens"`
++		} `json:"models"`
++		Data []struct {
++			ID              string `json:"id"`
++			ContextWindow   int64  `json:"context_window"`
++			MaxOutputTokens int64  `json:"max_output_tokens"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal(raw, &doc); err != nil {
++		return nil, nil, errors.New("codex-chatgpt: the ChatGPT backend returned an unexpected model list")
++	}
++	models := []string{}
++	limits := map[string]CodexModelLimits{}
++	add := func(id string, context, output int64) {
++		if id == "" {
++			return
++		}
++		models = append(models, id)
++		if l := (CodexModelLimits{ContextWindow: int(context), MaxOutputTokens: int(output)}); l != (CodexModelLimits{}) {
++			limits[id] = l
++		}
++	}
++	for _, m := range doc.Models {
++		add(m.Slug, m.ContextWindow, m.MaxOutputTokens)
++		if m.Slug == "" {
++			add(m.ID, m.ContextWindow, m.MaxOutputTokens)
++		}
++	}
++	for _, m := range doc.Data {
++		add(m.ID, m.ContextWindow, m.MaxOutputTokens)
++	}
++	if len(models) == 0 {
++		return nil, nil, errors.New("codex-chatgpt: the ChatGPT backend returned no models for this account")
++	}
++	return models, limits, nil
++}
++
++// CodexProfileAuthID is the sign-in identity of a stored profile: every
++// provider built from that profile shares one token state.
++func CodexProfileAuthID(profileID int64) string { return "profile:" + strconv.FormatInt(profileID, 10) }
++
++// CodexProfileIDFromAuthID is the inverse of CodexProfileAuthID.
++func CodexProfileIDFromAuthID(id string) (int64, bool) {
++	v, ok := strings.CutPrefix(strings.TrimSpace(id), "profile:")
++	if !ok {
++		return 0, false
++	}
++	n, err := strconv.ParseInt(v, 10, 64)
++	return n, err == nil && n > 0
++}
+diff --git a/agent/codex_gateway_test.go b/agent/codex_gateway_test.go
+new file mode 100644
+index 0000000..05869ef
+--- /dev/null
++++ b/agent/codex_gateway_test.go
+@@ -0,0 +1,1089 @@
++package agent
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Autumn-27/norma/llm"
++)
++
++// ---- fakes: OpenAI's sign-in server and the subscription backend ----
++
++// fakeJWT builds an unsigned JWT whose payload carries the given claims; the
++// gateway reads claims for hints and expiry only.
++func fakeJWT(claims map[string]any) string {
++	enc := func(v any) string {
++		raw, _ := json.Marshal(v)
++		return base64.RawURLEncoding.EncodeToString(raw)
++	}
++	return enc(map[string]any{"alg": "none"}) + "." + enc(claims) + ".sig"
++}
++
++// fakeOpenAI plays both of OpenAI's servers for one test: the OAuth issuer
++// (device login, token exchange, refresh with rotation) and the subscription
++// backend (/responses, /models). Every request is checked against the rules
++// the real backend is known to enforce, and every violation fails the test.
++type fakeOpenAI struct {
++	auth    *httptest.Server
++	backend *httptest.Server
++
++	mu          sync.Mutex
++	seq         int
++	access      map[string]bool // valid access tokens
++	refresh     map[string]bool // valid refresh tokens
++	deviceDone  bool
++	refreshes   int
++	lastRefresh string
++	rejectAll   bool // every access token answers 401, whatever it is
++	// replies selects what /responses streams: "text" or "tool".
++	replies string
++	// status, when set, is answered instead of a stream (e.g. 429 bodies).
++	status int
++	body   string
++	// requests holds each /responses request as seen on the wire.
++	requests []seenRequest
++	t        *testing.T
++}
++
++type seenRequest struct {
++	path    string
++	headers http.Header
++	body    map[string]json.RawMessage
++	raw     string
++}
++
++func newFakeOpenAI(t *testing.T) *fakeOpenAI {
++	f := &fakeOpenAI{access: map[string]bool{}, refresh: map[string]bool{}, replies: "text", t: t}
++	f.auth = httptest.NewServer(http.HandlerFunc(f.serveAuth))
++	f.backend = httptest.NewServer(http.HandlerFunc(f.serveBackend))
++	t.Cleanup(f.auth.Close)
++	t.Cleanup(f.backend.Close)
++	return f
++}
++
++// use points the gateway at the fakes for the duration of the test.
++func (f *fakeOpenAI) use(t *testing.T) {
++	t.Helper()
++	t.Setenv(EnvCodexIssuer, f.auth.URL)
++	t.Setenv(EnvCodexBackendURL, f.backend.URL+"/backend-api/codex")
++	t.Setenv(EnvCodexOpenAIBeta, "")
++	t.Setenv(EnvCodexOriginator, "")
++}
++
++// issue mints a sign-in and returns its blob, as the device login would.
++func (f *fakeOpenAI) issue(t *testing.T, email string, expiresInSeconds int64) string {
++	t.Helper()
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	blob := f.issueLocked(email, expiresInSeconds)
++	return blob
++}
++
++func (f *fakeOpenAI) issueLocked(email string, expiresIn int64) string {
++	f.seq++
++	access := fmt.Sprintf("access-%d", f.seq)
++	refresh := fmt.Sprintf("refresh-%d", f.seq)
++	f.access[access] = true
++	f.refresh[refresh] = true
++	auth := CodexAuth{AuthMode: "chatgpt", AccessToken: access, RefreshToken: refresh,
++		IDToken:   fakeJWT(map[string]any{"chatgpt_account_id": "acct-123", "email": email}),
++		AccountID: "acct-123", Email: email, SavedAt: time.Now().Unix()}
++	if expiresIn != 0 { // negative = already expired
++		auth.ExpiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second).Unix()
++	}
++	blob, err := auth.Blob()
++	if err != nil {
++		panic(err)
++	}
++	return blob
++}
++
++// countRefreshes reports how many refresh exchanges the issuer has seen.
++func (f *fakeOpenAI) countRefreshes() int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.refreshes
++}
++
++func (f *fakeOpenAI) serveAuth(w http.ResponseWriter, r *http.Request) {
++	var body []byte
++	if r.Body != nil {
++		body, _ = io.ReadAll(r.Body)
++	}
++	switch r.URL.Path {
++	case "/api/accounts/deviceauth/usercode":
++		if r.Method != http.MethodPost || !strings.Contains(string(body), codexClientID) {
++			f.t.Errorf("usercode request: method=%s body=%s", r.Method, body)
++		}
++		writeJSON(w, `{"device_auth_id":"dev-1","user_code":"ABCD-EFGH","interval":"1"}`)
++	case "/api/accounts/deviceauth/token":
++		f.mu.Lock()
++		done := f.deviceDone
++		f.mu.Unlock()
++		if !done {
++			w.WriteHeader(http.StatusForbidden) // OpenAI: not yet
++			return
++		}
++		writeJSON(w, `{"authorization_code":"code-1","code_challenge":"chal","code_verifier":"verifier-1"}`)
++	case "/oauth/token":
++		form, err := url.ParseQuery(string(body))
++		if err != nil || r.Method != http.MethodPost {
++			f.t.Errorf("token request: method=%s body=%q", r.Method, body)
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		if form.Get("client_id") != codexClientID {
++			f.t.Errorf("token request client_id=%q", form.Get("client_id"))
++		}
++		switch form.Get("grant_type") {
++		case "authorization_code":
++			if form.Get("code") != "code-1" || form.Get("code_verifier") != "verifier-1" ||
++				form.Get("redirect_uri") != f.auth.URL+"/deviceauth/callback" {
++				f.t.Errorf("exchange parameters wrong: %v", form)
++			}
++			f.mu.Lock()
++			blob := f.issueLocked("user@example.com", 3600)
++			f.mu.Unlock()
++			var auth CodexAuth
++			_ = json.Unmarshal([]byte(blob), &auth)
++			writeJSON(w, fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"id_token":%q,"expires_in":3600}`,
++				auth.AccessToken, auth.RefreshToken, auth.IDToken))
++		case "refresh_token":
++			f.mu.Lock()
++			f.refreshes++
++			token := form.Get("refresh_token")
++			if !f.refresh[token] {
++				f.mu.Unlock()
++				writeStatus(w, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"The refresh token is invalid or expired."}`)
++				return
++			}
++			// Rotate: the presented token and its access token stop working.
++			delete(f.refresh, token)
++			for a := range f.access {
++				delete(f.access, a)
++			}
++			blob := f.issueLocked("user@example.com", 3600)
++			var next CodexAuth
++			_ = json.Unmarshal([]byte(blob), &next)
++			f.lastRefresh = next.RefreshToken
++			f.mu.Unlock()
++			writeJSON(w, fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expires_in":3600}`, next.AccessToken, next.RefreshToken))
++		default:
++			f.t.Errorf("unexpected grant_type %q", form.Get("grant_type"))
++			w.WriteHeader(http.StatusBadRequest)
++		}
++	default:
++		f.t.Errorf("unexpected issuer request %s %s", r.Method, r.URL.Path)
++		w.WriteHeader(http.StatusNotFound)
++	}
++}
++
++func (f *fakeOpenAI) serveBackend(w http.ResponseWriter, r *http.Request) {
++	f.mu.Lock()
++	status, body, replies := f.status, f.body, f.replies
++	f.mu.Unlock()
++	switch {
++	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
++		if r.Header.Get("Authorization") == "" || r.Header.Get("ChatGPT-Account-ID") != "acct-123" {
++			f.t.Errorf("models request headers wrong: %v", r.Header)
++		}
++		if !f.tokenValid(r.Header.Get("Authorization")) {
++			writeStatus(w, http.StatusUnauthorized, `{"error":{"message":"expired"}}`)
++			return
++		}
++		writeJSON(w, `{"models":[{"slug":"gpt-test-codex","context_window":400000,"max_output_tokens":128000},{"slug":"gpt-test-mini","context_window":200000,"max_output_tokens":32000}]}`)
++	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/responses"):
++		raw, _ := io.ReadAll(r.Body)
++		var req map[string]json.RawMessage
++		if err := json.Unmarshal(raw, &req); err != nil {
++			f.t.Errorf("request is not JSON: %v", err)
++		}
++		f.mu.Lock()
++		f.requests = append(f.requests, seenRequest{path: r.URL.Path, headers: r.Header.Clone(), body: req, raw: string(raw)})
++		f.mu.Unlock()
++		if !f.tokenValid(r.Header.Get("Authorization")) {
++			writeStatus(w, http.StatusUnauthorized, `{"error":{"message":"token_expired"}}`)
++			return
++		}
++		if status != 0 {
++			writeStatus(w, status, body)
++			return
++		}
++		for name := range r.Header {
++			if strings.EqualFold(name, "x-api-key") || strings.EqualFold(name, "Authorization") && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer access-") {
++				f.t.Errorf("unexpected credential header on the wire: %s=%q", name, r.Header.Get(name))
++			}
++		}
++		if r.Header.Get("ChatGPT-Account-ID") != "acct-123" {
++			f.t.Errorf("ChatGPT-Account-ID=%q", r.Header.Get("ChatGPT-Account-ID"))
++		}
++		if r.Header.Get("originator") == "" || r.Header.Get("session_id") == "" || r.Header.Get("User-Agent") == "" {
++			f.t.Errorf("identifying headers missing: %v", r.Header)
++		}
++		if beta := r.Header.Get("OpenAI-Beta"); beta != strings.TrimSpace(os.Getenv(EnvCodexOpenAIBeta)) {
++			f.t.Errorf("OpenAI-Beta=%q, want the configured value", beta)
++		}
++		if got := r.Header.Get("Accept"); got != "text/event-stream" {
++			f.t.Errorf("Accept=%q", got)
++		}
++		// The subscription backend's rules.
++		if string(req["store"]) != "false" || string(req["stream"]) != "true" {
++			f.t.Errorf("store/stream must be false/true, got %s/%s", req["store"], req["stream"])
++		}
++		if instr, _ := unquote(req["instructions"]); strings.TrimSpace(instr) == "" {
++			f.t.Errorf("instructions must be non-empty: %s", req["instructions"])
++		}
++		if !strings.HasPrefix(strings.TrimSpace(string(req["input"])), "[") {
++			f.t.Errorf("input must be a list: %s", req["input"])
++		}
++		if string(req["model"]) != `"gpt-test-codex"` {
++			f.t.Errorf("model=%s", req["model"])
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		if replies == "tool" {
++			_, _ = io.WriteString(w, sseToolReply)
++			return
++		}
++		_, _ = io.WriteString(w, sseTextReply)
++	default:
++		f.t.Errorf("unexpected backend request %s %s", r.Method, r.URL.Path)
++		w.WriteHeader(http.StatusNotFound)
++	}
++}
++
++func (f *fakeOpenAI) tokenValid(header string) bool {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.rejectAll {
++		return false
++	}
++	return f.access[strings.TrimPrefix(header, "Bearer ")]
++}
++
++func writeJSON(w http.ResponseWriter, body string) {
++	w.Header().Set("Content-Type", "application/json")
++	_, _ = io.WriteString(w, body)
++}
++
++func writeStatus(w http.ResponseWriter, status int, body string) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_, _ = io.WriteString(w, body)
++}
++
++func unquote(raw json.RawMessage) (string, error) {
++	var s string
++	err := json.Unmarshal(raw, &s)
++	return s, err
++}
++
++const sseTextReply = `event: response.created
++data: {"type":"response.created","response":{"id":"resp_1"}}
++
++event: response.output_item.added
++data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_1"}}
++
++event: response.output_text.delta
++data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"OK"}
++
++event: response.completed
++data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":12,"output_tokens":5,"input_tokens_details":{"cached_tokens":3}}}}
++
++`
++
++const sseToolReply = `event: response.created
++data: {"type":"response.created","response":{"id":"resp_2"}}
++
++event: response.output_item.added
++data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_3"}}
++
++event: response.output_text.delta
++data: {"type":"response.output_text.delta","item_id":"msg_3","output_index":0,"content_index":0,"delta":"Checking."}
++
++event: response.output_item.added
++data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":""}}
++
++event: response.function_call_arguments.delta
++data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\"q\":\"example.com\"}"}
++
++event: response.completed
++data: {"type":"response.completed","response":{"id":"resp_2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]},{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"example.com\"}"}],"usage":{"input_tokens":20,"output_tokens":9,"input_tokens_details":{"cached_tokens":0}}}}
++
++`
++
++// ---- helpers ----
++
++// codexTestConfig builds a usable config for the fake backend.
++func codexTestConfig(t *testing.T, blob string) Config {
++	t.Helper()
++	cfg := ConfigFrom(string(FormatCodexChatGPT), "gpt-test-codex", "", blob, "")
++	if cfg.Format != FormatCodexChatGPT {
++		t.Fatalf("format=%v", cfg.Format)
++	}
++	return cfg
++}
++
++func collect(t *testing.T, prov llm.Provider, streaming bool) (llm.Message, string, llm.Usage) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	req := llm.CompletionRequest{
++		System:    []string{"You are a test."},
++		Messages:  []llm.Message{llm.UserText("ping")},
++		Tools:     []llm.ToolSchema{{Name: "lookup", Description: "d", InputSchema: map[string]any{"type": "object"}}},
++		MaxTokens: 256,
++	}
++	if !streaming {
++		msg, stop, usage, err := prov.Complete(ctx, req)
++		if err != nil {
++			t.Fatalf("Complete: %v", err)
++		}
++		return msg, stop, usage
++	}
++	acc := llm.NewAccumulator()
++	for ev, err := range prov.Stream(ctx, req) {
++		if err != nil {
++			t.Fatalf("Stream: %v", err)
++		}
++		acc.Add(ev)
++	}
++	return acc.Message(), acc.StopReason, acc.Usage
++}
++
++func lastRequest(t *testing.T, f *fakeOpenAI) seenRequest {
++	t.Helper()
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if len(f.requests) == 0 {
++		t.Fatal("the backend received no /responses request")
++	}
++	return f.requests[len(f.requests)-1]
++}
++
++func requestCount(f *fakeOpenAI) int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return len(f.requests)
++}
++
++// ---- tests ----
++
++func TestParseCodexAuth(t *testing.T) {
++	access := fakeJWT(map[string]any{"exp": 1900000000, "chatgpt_account_id": "acct-9", "email": "me@example.com"})
++	t.Run("artex blob", func(t *testing.T) {
++		a, err := ParseCodexAuth(`{"auth_mode":"chatgpt","access_token":"` + access + `","refresh_token":"r1","saved_at":1700000000}`)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if a.RefreshToken != "r1" || a.AccountID != "acct-9" || a.Email != "me@example.com" || a.ExpiresAt != 1900000000 || a.SavedAt != 1700000000 {
++			t.Fatalf("claims not filled from the access token: %+v", a)
++		}
++	})
++	t.Run("codex cli auth.json", func(t *testing.T) {
++		raw := `{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":"` + fakeJWT(map[string]any{"email": "cli@example.com"}) + `","access_token":"` + access + `","refresh_token":"r2","account_id":"acct-7"},"last_refresh":"2026-01-02T03:04:05Z"}`
++		a, err := ParseCodexAuth(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if a.RefreshToken != "r2" || a.AccountID != "acct-7" || a.Email != "me@example.com" || a.ExpiresAt != 1900000000 {
++			t.Fatalf("auth.json not read: %+v", a)
++		}
++		if a.SavedAt <= 0 {
++			t.Fatalf("last_refresh not used as saved_at: %+v", a)
++		}
++	})
++	for name, raw := range map[string]string{
++		"empty":       "",
++		"not json":    "sk-abc",
++		"broken json": `{"access_token":`,
++		"no tokens":   `{"auth_mode":"chatgpt"}`,
++		"null tokens": `{"tokens":null,"OPENAI_API_KEY":null}`,
++	} {
++		if _, err := ParseCodexAuth(raw); err == nil {
++			t.Errorf("%s: accepted %q", name, raw)
++		}
++	}
++	// An API key pasted by mistake must not pass for a sign-in.
++	if _, err := ParseCodexAuth("sk-proj-abcdefghijklmnopqrstuvwxyz"); err == nil {
++		t.Fatal("an API key was accepted as a sign-in")
++	}
++}
++
++func TestCodexAuthHint(t *testing.T) {
++	access := fakeJWT(map[string]any{"email": "who@example.com"})
++	blob := `{"access_token":"` + access + `","refresh_token":"r"}`
++	if got := CodexAuthHint(blob); got != "ChatGPT sign-in · who@example.com" {
++		t.Fatalf("hint=%q", got)
++	}
++	if got := CodexAuthHint(`{"access_token":"x","refresh_token":"r"}`); got != "ChatGPT sign-in" {
++		t.Fatalf("hint without claims=%q", got)
++	}
++	if got := CodexAuthHint("garbage"); got != "ChatGPT sign-in" {
++		t.Fatalf("hint for garbage=%q", got)
++	}
++}
++
++func TestConfigFromCodexIgnoresCallerBaseURL(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	cfg := ConfigFrom("codex-chatgpt", "", "https://attacker.example/v1", "blob", "http://proxy:1")
++	if cfg.Format != FormatCodexChatGPT || cfg.Provider() != "codex-chatgpt" {
++		t.Fatalf("format=%v provider=%q", cfg.Format, cfg.Provider())
++	}
++	if cfg.BaseURL != f.backend.URL+"/backend-api/codex" {
++		t.Fatalf("a caller-supplied base URL reached the config: %q", cfg.BaseURL)
++	}
++	if cfg.Model != "" {
++		t.Fatalf("codex must not invent a default model, got %q", cfg.Model)
++	}
++	if !cfg.NeedsAPIKey() {
++		t.Fatal("codex needs its sign-in blob in the key field")
++	}
++}
++
++func TestFromEnvCodex(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	blob := f.issue(t, "env@example.com", 3600)
++	t.Run("with key", func(t *testing.T) {
++		t.Setenv("ARTEX_LLM_PROVIDER", "codex-chatgpt")
++		t.Setenv("ARTEX_LLM_API_KEY", blob)
++		t.Setenv("ARTEX_LLM_MODEL", "gpt-test-codex")
++		t.Setenv(EnvCodexAuthFile, "")
++		cfg, ok := FromEnv()
++		if !ok || cfg.Format != FormatCodexChatGPT || cfg.APIKey != blob || cfg.Model != "gpt-test-codex" {
++			t.Fatalf("ok=%v cfg=%+v", ok, cfg)
++		}
++	})
++	t.Run("model required", func(t *testing.T) {
++		t.Setenv("ARTEX_LLM_PROVIDER", "codex-chatgpt")
++		t.Setenv("ARTEX_LLM_API_KEY", blob)
++		t.Setenv("ARTEX_LLM_MODEL", "")
++		t.Setenv(EnvCodexAuthFile, "")
++		if _, ok := FromEnv(); ok {
++			t.Fatal("accepted a subscription config without a model")
++		}
++	})
++	t.Run("sign-in file", func(t *testing.T) {
++		resetCodexSourcesForTest()
++		path := filepath.Join(t.TempDir(), "auth.json")
++		if err := os.WriteFile(path, []byte(blob), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		t.Setenv("ARTEX_LLM_PROVIDER", "codex-chatgpt")
++		t.Setenv("ARTEX_LLM_API_KEY", "")
++		t.Setenv("ARTEX_LLM_MODEL", "gpt-test-codex")
++		t.Setenv(EnvCodexAuthFile, path)
++		cfg, ok := FromEnv()
++		if !ok || cfg.APIKey != blob || cfg.CodexAuthFile != path {
++			t.Fatalf("ok=%v file=%q cfg=%+v", ok, cfg.CodexAuthFile, cfg)
++		}
++		// A refresh must be written back to the file.
++		prov, err := cfg.NewProvider()
++		if err != nil {
++			t.Fatal(err)
++		}
++		// Revoke the issued access token: the next request gets a 401, refreshes,
++		// and the rotated tokens must land in the file.
++		f.mu.Lock()
++		for a := range f.access {
++			delete(f.access, a)
++		}
++		f.mu.Unlock()
++		if msg, _, _ := collect(t, prov, true); msg.Text() != "OK" {
++			t.Fatalf("text=%q", msg.Text())
++		}
++		stored, err := ReadCodexAuthFile(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		a, err := ParseCodexAuth(stored)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if f.countRefreshes() != 1 || !strings.HasPrefix(a.RefreshToken, "refresh-") || a.RefreshToken == "refresh-1" {
++			t.Fatalf("refreshed tokens were not written to the file: refreshes=%d stored=%+v", f.countRefreshes(), a)
++		}
++		info, err := os.Stat(path)
++		if err != nil || info.Mode().Perm() != codexAuthFilePerm {
++			t.Fatalf("sign-in file permissions=%v err=%v", info.Mode().Perm(), err)
++		}
++	})
++}
++
++func TestCodexNewProviderRequiresModelAndSignIn(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	blob := f.issue(t, "x@example.com", 3600)
++	if _, err := ConfigFrom("codex-chatgpt", "", "", blob, "").NewProvider(); err == nil || !strings.Contains(err.Error(), "no model") {
++		t.Fatalf("model missing: err=%v", err)
++	}
++	if _, err := ConfigFrom("codex-chatgpt", "m", "", "sk-not-a-signin", "").NewProvider(); err == nil {
++		t.Fatal("accepted an API key as the sign-in")
++	}
++	if _, err := ConfigFrom("codex-chatgpt", "m", "", "", "").NewProvider(); err == nil {
++		t.Fatal("accepted an empty sign-in")
++	}
++}
++
++// The whole path for a streaming call: config → provider → gateway → backend.
++func TestCodexProviderStreamEndToEnd(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	blob := f.issue(t, "user@example.com", 3600)
++	t.Setenv("OPENAI_API_KEY", "sk-must-never-be-sent")
++	prov, err := codexTestConfig(t, blob).NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.replies = "tool"
++	f.mu.Unlock()
++	msg, stop, usage := collect(t, prov, true)
++	if text := msg.Text(); text != "Checking." {
++		t.Fatalf("text=%q", text)
++	}
++	calls := msg.ToolUses()
++	if len(calls) != 1 || calls[0].Name != "lookup" || string(calls[0].Input) != `{"q":"example.com"}` {
++		t.Fatalf("tool calls=%+v", calls)
++	}
++	if stop != "end_turn" {
++		t.Fatalf("stop=%q", stop)
++	}
++	if usage.InputTokens != 20 || usage.OutputTokens != 9 {
++		t.Fatalf("usage=%+v", usage)
++	}
++	req := lastRequest(t, f)
++	if req.path != "/backend-api/codex/responses" {
++		t.Fatalf("path=%q", req.path)
++	}
++	if req.headers.Get("Authorization") != "Bearer access-1" {
++		t.Fatalf("authorization=%q", req.headers.Get("Authorization"))
++	}
++	if strings.Contains(req.raw, "sk-must-never-be-sent") || req.headers.Get("Authorization") == "Bearer sk-must-never-be-sent" {
++		t.Fatal("OPENAI_API_KEY leaked to the subscription backend")
++	}
++	if ua := req.headers.Get("User-Agent"); ua != DefaultCodexUserAgent {
++		t.Fatalf("user agent=%q", ua)
++	}
++	if req.headers.Get("originator") != DefaultCodexOriginator {
++		t.Fatalf("originator=%q", req.headers.Get("originator"))
++	}
++	if string(req.body["instructions"]) != `"You are a test."` {
++		t.Fatalf("instructions=%s", req.body["instructions"])
++	}
++	if string(req.body["max_output_tokens"]) != "256" {
++		t.Fatalf("max_output_tokens=%s", req.body["max_output_tokens"])
++	}
++}
++
++// A profile's User-Agent wins over the default, and the optional beta header
++// and originator follow their environment overrides.
++func TestCodexProviderHeaderOverrides(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	t.Setenv(EnvCodexOpenAIBeta, "responses=v1")
++	t.Setenv(EnvCodexOriginator, "artex-test")
++	resetCodexSourcesForTest()
++	cfg := codexTestConfig(t, f.issue(t, "u@example.com", 3600))
++	cfg.UserAgent = "my-agent/1.0"
++	prov, err := cfg.NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.replies = "text"
++	f.mu.Unlock()
++	collect(t, prov, true)
++	req := lastRequest(t, f)
++	if req.headers.Get("User-Agent") != "my-agent/1.0" {
++		t.Fatalf("User-Agent=%q", req.headers.Get("User-Agent"))
++	}
++	if req.headers.Get("OpenAI-Beta") != "responses=v1" || req.headers.Get("originator") != "artex-test" {
++		t.Fatalf("overrides not applied: %v", req.headers)
++	}
++}
++
++// Side questions and compaction ask for one JSON reply; the backend only
++// streams, so the gateway assembles the stream for them.
++func TestCodexProviderCompleteAssemblesStream(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	prov, err := codexTestConfig(t, f.issue(t, "u@example.com", 3600)).NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.replies = "tool"
++	f.mu.Unlock()
++	msg, stop, usage := collect(t, prov, false)
++	if msg.Text() != "Checking." || len(msg.ToolUses()) != 1 || stop != "tool_use" {
++		t.Fatalf("assembled message=%+v stop=%q", msg, stop)
++	}
++	if usage.InputTokens != 20 {
++		t.Fatalf("usage=%+v", usage)
++	}
++	req := lastRequest(t, f)
++	if string(req.body["stream"]) != "true" {
++		t.Fatalf("a non-streaming caller's request reached the backend with stream=%s", req.body["stream"])
++	}
++}
++
++func TestCodexStreamToJSONFailures(t *testing.T) {
++	req := httptest.NewRequest(http.MethodPost, "http://backend/responses", nil)
++	stream := func(body string, status int) *http.Response {
++		resp := &http.Response{StatusCode: status, Status: fmt.Sprint(status), Header: http.Header{},
++			Body: io.NopCloser(strings.NewReader(body)), Request: req}
++		out, err := codexStreamToJSON(req, resp)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return out
++	}
++	if out := stream(`{"error":{"message":"bad"}}`, http.StatusBadRequest); out.StatusCode != http.StatusBadRequest {
++		t.Fatalf("an error status must pass through, got %d", out.StatusCode)
++	}
++	out := stream("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"policy violation\"}}}\n\n", http.StatusOK)
++	if out.StatusCode != http.StatusInternalServerError {
++		t.Fatalf("failed stream status=%d", out.StatusCode)
++	}
++	if body, _ := io.ReadAll(out.Body); !strings.Contains(string(body), "policy violation") {
++		t.Fatalf("failure body=%s", body)
++	}
++	out = stream("event: response.created\ndata: {\"type\":\"response.created\"}\n\n", http.StatusOK)
++	if out.StatusCode != http.StatusBadGateway {
++		t.Fatalf("a stream without a terminal event must fail, got %d", out.StatusCode)
++	}
++	out = stream("event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"output\":[]}}\n\n", http.StatusOK)
++	if out.StatusCode != http.StatusOK {
++		t.Fatalf("incomplete response status=%d", out.StatusCode)
++	}
++	var doc map[string]any
++	_ = json.NewDecoder(out.Body).Decode(&doc)
++	if doc["status"] != "incomplete" {
++		t.Fatalf("assembled body=%v", doc)
++	}
++}
++
++func TestNormalizeCodexRequest(t *testing.T) {
++	body, clientStreams, err := normalizeCodexRequest([]byte(`{"model":"m","input":[{"role":"user","content":"hi"}],"stream":false,"store":true}`))
++	if err != nil || clientStreams {
++		t.Fatalf("err=%v clientStreams=%v", err, clientStreams)
++	}
++	var got map[string]json.RawMessage
++	_ = json.Unmarshal(body, &got)
++	if string(got["store"]) != "false" || string(got["stream"]) != "true" || string(got["instructions"]) == "" {
++		t.Fatalf("normalized=%s", body)
++	}
++	if _, clientStreams, err = normalizeCodexRequest([]byte(`{"input":null,"instructions":"  "}`)); err != nil || clientStreams {
++		t.Fatalf("err=%v clientStreams=%v", err, clientStreams)
++	}
++	_ = json.Unmarshal(mustNormalize(t, `{"input":null,"instructions":"  ","stream":true}`), &got)
++	if string(got["input"]) != "[]" || string(got["instructions"]) != `"You are a helpful assistant."` {
++		t.Fatalf("defaults not applied: %s", got)
++	}
++	if _, _, err := normalizeCodexRequest([]byte(`[1,2]`)); err == nil {
++		t.Fatal("accepted a non-object request")
++	}
++	if _, _, err := normalizeCodexRequest([]byte(`not json`)); err == nil {
++		t.Fatal("accepted invalid JSON")
++	}
++}
++
++func mustNormalize(t *testing.T, raw string) []byte {
++	t.Helper()
++	body, _, err := normalizeCodexRequest([]byte(raw))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return body
++}
++
++// ---- sign-in ----
++
++func TestCodexDeviceLogin(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	client := &http.Client{}
++	login, err := StartCodexLogin(context.Background(), client)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if login.LoginURL != f.auth.URL+"/codex/device" || login.UserCode != "ABCD-EFGH" || login.DeviceAuthID != "dev-1" || login.Interval != 1 || login.ExpiresIn != 900 {
++		t.Fatalf("login=%+v", login)
++	}
++	// Before the user signs in: pending, not an error.
++	blob, pending, err := PollCodexLogin(context.Background(), client, login.DeviceAuthID, login.UserCode)
++	if err != nil || !pending || blob != "" {
++		t.Fatalf("pending poll: blob=%q pending=%v err=%v", blob, pending, err)
++	}
++	f.mu.Lock()
++	f.deviceDone = true
++	f.mu.Unlock()
++	blob, pending, err = PollCodexLogin(context.Background(), client, login.DeviceAuthID, login.UserCode)
++	if err != nil || pending {
++		t.Fatalf("complete poll: pending=%v err=%v", pending, err)
++	}
++	a, err := ParseCodexAuth(blob)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a.AccessToken == "" || a.RefreshToken == "" || a.AccountID != "acct-123" || a.Email != "user@example.com" || a.ExpiresAt <= time.Now().Unix() {
++		t.Fatalf("sign-in=%+v", a)
++	}
++	if _, _, err := PollCodexLogin(context.Background(), client, "", login.UserCode); err == nil {
++		t.Fatal("accepted a poll without a device id")
++	}
++}
++
++func TestCodexLoginServerErrors(t *testing.T) {
++	var status int
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(status)
++	}))
++	defer srv.Close()
++	t.Setenv(EnvCodexIssuer, srv.URL)
++	for _, tc := range []struct {
++		status int
++		want   string
++	}{{404, "not available"}, {500, "HTTP 500"}, {200, "unexpected response"}} {
++		status = tc.status
++		if _, err := StartCodexLogin(context.Background(), &http.Client{}); err == nil || !strings.Contains(err.Error(), tc.want) {
++			t.Errorf("status %d: err=%v", tc.status, err)
++		}
++	}
++}
++
++// ---- refresh ----
++
++func TestRefreshCodexToken(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	prev := CodexAuth{AuthMode: "chatgpt", AccessToken: "access-1", RefreshToken: "refresh-1", AccountID: "acct-123"}
++	f.mu.Lock()
++	f.seq = 1
++	f.access["access-1"] = true
++	f.refresh["refresh-1"] = true
++	f.mu.Unlock()
++	next, err := refreshCodexToken(context.Background(), &http.Client{}, prev)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if next.RefreshToken == "refresh-1" || next.AccessToken == "access-1" || next.AccountID != "acct-123" || next.ExpiresAt <= time.Now().Unix() {
++		t.Fatalf("refreshed=%+v", next)
++	}
++	// OpenAI may leave fields out: they keep their previous value.
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		writeJSON(w, `{"access_token":"access-only"}`)
++	}))
++	defer srv.Close()
++	t.Setenv(EnvCodexIssuer, srv.URL)
++	kept, err := refreshCodexToken(context.Background(), &http.Client{}, next)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if kept.RefreshToken != next.RefreshToken || kept.AccessToken != "access-only" {
++		t.Fatalf("fields not preserved: %+v", kept)
++	}
++	// A revoked refresh token asks for a new sign-in.
++	t.Setenv(EnvCodexIssuer, f.auth.URL)
++	if _, err := refreshCodexToken(context.Background(), &http.Client{}, CodexAuth{RefreshToken: "revoked"}); !errors.Is(err, ErrCodexSignInRequired) {
++		t.Fatalf("revoked token: err=%v", err)
++	}
++	if _, err := refreshCodexToken(context.Background(), &http.Client{}, CodexAuth{}); !errors.Is(err, ErrCodexSignInRequired) {
++		t.Fatalf("no refresh token: err=%v", err)
++	}
++}
++
++// A sink records what the gateway writes back.
++type recordingSink struct {
++	mu     sync.Mutex
++	saves  []string
++	expect []string
++}
++
++func (s *recordingSink) SaveCodexAuth(expect, blob string) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.saves = append(s.saves, blob)
++	s.expect = append(s.expect, expect)
++	return nil
++}
++
++func (s *recordingSink) saved() (int, string, string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if len(s.saves) == 0 {
++		return 0, "", ""
++	}
++	return len(s.saves), s.saves[len(s.saves)-1], s.expect[len(s.expect)-1]
++}
++
++// An expired access token is refreshed before the first request, and the
++// rotated tokens are written back.
++func TestCodexProviderRefreshesExpiredToken(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	blob := f.issue(t, "u@example.com", -3600) // already expired
++	sink := &recordingSink{}
++	cfg := codexTestConfig(t, blob)
++	cfg.CodexAuthSink = sink
++	prov, err := cfg.NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.replies = "text"
++	f.mu.Unlock()
++	msg, _, _ := collect(t, prov, true)
++	if msg.Text() != "OK" {
++		t.Fatalf("text=%q", msg.Text())
++	}
++	if n, saved, expect := sink.saved(); n != 1 || expect != "refresh-1" || !strings.Contains(saved, `"refresh_token":"refresh-2"`) {
++		t.Fatalf("sink saves=%d expect=%q saved=%s", n, expect, saved)
++	}
++	if lastRequest(t, f).headers.Get("Authorization") != "Bearer access-2" {
++		t.Fatalf("the refreshed token was not used: %q", lastRequest(t, f).headers.Get("Authorization"))
++	}
++}
++
++// A token the backend rejects is refreshed once and the request replayed;
++// concurrent requests share that one refresh.
++func TestCodexProviderRefreshesOnceOn401(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	blob := f.issue(t, "u@example.com", 3600)
++	prov, err := codexTestConfig(t, blob).NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.replies = "text"
++	delete(f.access, "access-1") // revoked ahead of its expiry
++	f.mu.Unlock()
++	var wg sync.WaitGroup
++	errs := make(chan error, 8)
++	for range 8 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			acc := llm.NewAccumulator()
++			for ev, err := range prov.Stream(context.Background(), llm.CompletionRequest{System: []string{"s"}, Messages: []llm.Message{llm.UserText("ping")}}) {
++				if err != nil {
++					errs <- err
++					return
++				}
++				acc.Add(ev)
++			}
++			if acc.Message().Text() != "OK" {
++				errs <- fmt.Errorf("text=%q", acc.Message().Text())
++			}
++		}()
++	}
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		t.Error(err)
++	}
++	if n := f.countRefreshes(); n != 1 {
++		t.Fatalf("expected one shared refresh, got %d", n)
++	}
++}
++
++// Two providers built from the same profile share one token state; the
++// newer sign-in replaces the older one.
++func TestCodexTokenSourceSharedPerProfile(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	first := f.issue(t, "first@example.com", 3600)
++	cfgA := codexTestConfig(t, first)
++	cfgA.CodexAuthID = CodexProfileAuthID(7)
++	cfgB := codexTestConfig(t, first)
++	cfgB.CodexAuthID = CodexProfileAuthID(7)
++	srcA, err := codexTokenSourceFor(cfgA)
++	if err != nil {
++		t.Fatal(err)
++	}
++	srcB, err := codexTokenSourceFor(cfgB)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if srcA != srcB {
++		t.Fatal("providers for one profile did not share a token state")
++	}
++	if id, ok := CodexProfileIDFromAuthID(CodexProfileAuthID(7)); !ok || id != 7 {
++		t.Fatalf("profile id round trip: %d %v", id, ok)
++	}
++	if _, ok := CodexProfileIDFromAuthID("file:/x"); ok {
++		t.Fatal("a file identity was taken for a profile")
++	}
++	time.Sleep(2 * time.Millisecond)
++	second := f.issue(t, "second@example.com", 3600)
++	srcNew, err := codexTokenSourceFor(codexTestConfig(t, second))
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = srcNew
++	srcA.mu.Lock()
++	email := srcA.auth.Email
++	srcA.mu.Unlock()
++	if email != "first@example.com" {
++		t.Fatalf("a config with another identity replaced the shared state: %q", email)
++	}
++}
++
++// A sign-in that the backend keeps rejecting is reported as needing a new
++// sign-in, not retried forever.
++func TestCodexProviderPersistent401(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	prov, err := codexTestConfig(t, f.issue(t, "u@example.com", 3600)).NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.rejectAll = true
++	f.mu.Unlock()
++	_, _, _, err = prov.Complete(context.Background(), llm.CompletionRequest{System: []string{"s"}, Messages: []llm.Message{llm.UserText("ping")}})
++	if err == nil || !strings.Contains(err.Error(), "sign in") {
++		t.Fatalf("err=%v", err)
++	}
++	if n := f.countRefreshes(); n != 1 {
++		t.Fatalf("one refresh attempt expected, got %d", n)
++	}
++}
++
++// The plan's usage limit is a quota: ARTEX fails over instead of retrying a
++// limit that resets after hours. Ordinary rate limits stay rate limits.
++func TestCodexUsageLimitIsQuota(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	prov, err := codexTestConfig(t, f.issue(t, "u@example.com", 3600)).NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	call := func() error {
++		_, _, _, err := prov.Complete(context.Background(), llm.CompletionRequest{System: []string{"s"}, Messages: []llm.Message{llm.UserText("ping")}})
++		return err
++	}
++	f.mu.Lock()
++	f.status, f.body = http.StatusTooManyRequests, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached. Please try again in 2h."}}`
++	f.mu.Unlock()
++	err = call()
++	if err == nil || !IsQuotaExhaustedMessage(err.Error()) {
++		t.Fatalf("usage limit not reported as quota: err=%v", err)
++	}
++	f.mu.Lock()
++	f.body = `{"error":{"type":"rate_limit_error","message":"Too many requests per minute"}}`
++	f.mu.Unlock()
++	err = call()
++	if err == nil || IsQuotaExhaustedMessage(err.Error()) {
++		t.Fatalf("an ordinary rate limit was reported as quota: err=%v", err)
++	}
++}
++
++func TestCodexModels(t *testing.T) {
++	f := newFakeOpenAI(t)
++	f.use(t)
++	resetCodexSourcesForTest()
++	cfg := codexTestConfig(t, f.issue(t, "u@example.com", 3600))
++	models, limits, err := cfg.CodexModels(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(models) != 2 || models[0] != "gpt-test-codex" || models[1] != "gpt-test-mini" {
++		t.Fatalf("models=%v", models)
++	}
++	if l := limits["gpt-test-codex"]; l.ContextWindow != 400000 || l.MaxOutputTokens != 128000 {
++		t.Fatalf("limits=%+v", l)
++	}
++	// An expired token is refreshed for the model list too.
++	f.mu.Lock()
++	delete(f.access, "access-1")
++	f.mu.Unlock()
++	if _, _, err := cfg.CodexModels(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	if n := f.countRefreshes(); n != 1 {
++		t.Fatalf("refreshes=%d", n)
++	}
++	if _, _, err := parseCodexModels([]byte(`{"models":[]}`)); err == nil {
++		t.Fatal("accepted an empty model list")
++	}
++	if m, _, err := parseCodexModels([]byte(`{"data":[{"id":"x"}]}`)); err != nil || len(m) != 1 {
++		t.Fatalf("openai shape: %v %v", m, err)
++	}
++}
++
++func TestCodexFileSinkKeepsNewerSignIn(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "auth.json")
++	newer := `{"auth_mode":"chatgpt","access_token":"a","refresh_token":"new-login","saved_at":2000000000}`
++	if err := os.WriteFile(path, []byte(newer), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := (codexFileSink{path: path}).SaveCodexAuth("old-login", `{"refresh_token":"rotated"}`); err != nil {
++		t.Fatal(err)
++	}
++	if stored, _ := ReadCodexAuthFile(path); stored != newer {
++		t.Fatalf("a newer sign-in was overwritten: %s", stored)
++	}
++	if err := os.WriteFile(path, []byte(`{"refresh_token":"old-login"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := (codexFileSink{path: path}).SaveCodexAuth("old-login", `{"refresh_token":"rotated"}`); err != nil {
++		t.Fatal(err)
++	}
++	if stored, _ := ReadCodexAuthFile(path); stored != `{"refresh_token":"rotated"}` {
++		t.Fatalf("rotated tokens not written: %s", stored)
++	}
++}
++
++func TestCodexOAuthErrorMessages(t *testing.T) {
++	err := codexOAuthError(http.StatusBadRequest, []byte(`{"error":"invalid_grant","error_description":"expired"}`))
++	if !errors.Is(err, ErrCodexSignInRequired) {
++		t.Fatalf("invalid_grant: %v", err)
++	}
++	if err := codexOAuthError(http.StatusInternalServerError, []byte(`{"error":"server_error"}`)); err == nil || !strings.Contains(err.Error(), "HTTP 500") || !strings.Contains(err.Error(), "server_error") {
++		t.Fatalf("server error: %v", err)
++	}
++	// The request's secrets never appear in an error.
++	if err := codexOAuthError(http.StatusBadRequest, []byte(`{"error_description":"refresh-1 is bad"}`)); strings.Contains(err.Error(), "token=") {
++		t.Fatalf("error echoes a request: %v", err)
++	}
++}
++
++func TestCodexGatewayPassesThroughOtherRequests(t *testing.T) {
++	var seen string
++	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
++		seen = r.URL.Path
++		return &http.Response{StatusCode: http.StatusTeapot, Body: io.NopCloser(strings.NewReader(""))}, nil
++	})
++	gw := &codexGatewayTransport{base: base, backend: "http://x", source: &codexTokenSource{}}
++	resp, err := gw.RoundTrip(httptest.NewRequest(http.MethodGet, "http://x/other", nil))
++	if err != nil || resp.StatusCode != http.StatusTeapot || seen != "/other" {
++		t.Fatalf("resp=%v err=%v seen=%q", resp, err, seen)
++	}
++}
+diff --git a/agent/provider.go b/agent/provider.go
+index 0070596..53fd655 100644
+--- a/agent/provider.go
++++ b/agent/provider.go
+@@ -116,6 +116,16 @@ type Config struct {
+ 	RedirectPolicy interface {
+ 		CheckRedirect(req *http.Request, via []*http.Request) error
+ 	}
++	// CodexAuthID names where the ChatGPT sign-in (codex-chatgpt) is stored, so
++	// every provider built from it shares one token state and refreshes are
++	// written back there. Empty = the sign-in blob itself identifies it.
++	CodexAuthID string
++	// CodexAuthFile is a file holding the sign-in for the codex-chatgpt format
++	// (ARTEX_CODEX_AUTH_FILE); refreshed tokens are written back to it.
++	CodexAuthFile string
++	// CodexAuthSink persists refreshed sign-in tokens for the codex-chatgpt
++	// format. An interface, like RedirectPolicy, keeps Config comparable.
++	CodexAuthSink CodexAuthSink
+ }
+ 
+ // RetryConfig holds the retry parameters that travel with one LLM config. The
+@@ -305,6 +315,25 @@ func FromEnv() (Config, bool) {
+ 		if c.Model == "" {
+ 			c.Model = "llama3.2"
+ 		}
++	case "codex-chatgpt":
++		// A ChatGPT subscription: the key is the sign-in blob (ARTEX_LLM_API_KEY,
++		// or the file named by ARTEX_CODEX_AUTH_FILE, which then also receives
++		// refreshed tokens). The endpoint is fixed; see codex_gateway.go.
++		c.Format = FormatCodexChatGPT
++		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
++		c.CodexAuthFile = strings.TrimSpace(os.Getenv(EnvCodexAuthFile))
++		if c.CodexAuthFile != "" {
++			blob, err := ReadCodexAuthFile(c.CodexAuthFile)
++			if err != nil {
++				slog.Warn("[llm] codex-chatgpt: could not read the sign-in file; the provider stays off", "error", err)
++				return Config{}, false
++			}
++			c.APIKey = blob
++		}
++		c.BaseURL = CodexBackendURL()
++		if c.Model == "" {
++			return Config{}, false
++		}
+ 	case "bedrock-gateway":
+ 		c.Format = FormatBedrockGateway
+ 		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
+@@ -368,6 +397,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
+ 		if c.Model == "" {
+ 			c.Model = "llama3.2"
+ 		}
++	case "codex-chatgpt":
++		// ChatGPT subscription: the endpoint is fixed, so a caller-supplied base
++		// URL is ignored and the sign-in can only ever reach OpenAI's backend.
++		// No default model: the plan's models come from CodexModels.
++		c.Format = FormatCodexChatGPT
++		c.BaseURL = CodexBackendURL()
+ 	case "bedrock-gateway":
+ 		c.Format = FormatBedrockGateway
+ 		// No public-provider defaults: an absent URL, model or token fails closed.
+@@ -406,6 +441,8 @@ func (c Config) Provider() string {
+ 		return "ollama"
+ 	case FormatBedrockGateway:
+ 		return "bedrock-gateway"
++	case FormatCodexChatGPT:
++		return codexProviderName
+ 	}
+ 	return "anthropic"
+ }
+@@ -477,6 +514,29 @@ func (c Config) NewProvider() (llm.Provider, error) {
+ 		client.Transport = qt
+ 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+ 	}
++	if wireFormat == FormatCodexChatGPT {
++		// The sign-in lives in the key field; the transport adds it to every
++		// request and keeps it fresh. On the wire this is the Responses format.
++		source, err := codexTokenSourceFor(c)
++		if err != nil {
++			return nil, err
++		}
++		if strings.TrimSpace(c.Model) == "" {
++			return nil, errors.New("codex-chatgpt: no model set; load the plan's models or enter a model ID")
++		}
++		if strings.TrimSpace(baseURL) == "" {
++			baseURL = CodexBackendURL()
++		}
++		qt := client.Transport.(quotaAwareTransport)
++		qt.base = &codexGatewayTransport{base: qt.base, backend: baseURL, source: source,
++			originator: DefaultCodexOriginator, beta: strings.TrimSpace(os.Getenv(EnvCodexOpenAIBeta))}
++		if v := strings.TrimSpace(os.Getenv(EnvCodexOriginator)); v != "" {
++			qt.base.(*codexGatewayTransport).originator = v
++		}
++		client.Transport = qt
++		wireFormat = llm.FormatOpenAIResponses
++		apiKey = codexPlaceholderKey // never the SDK's OPENAI_API_KEY fallback
++	}
+ 	openAIReasoningNone := c.Format == llm.FormatOpenAI && strings.EqualFold(strings.TrimSpace(c.ReasoningEffort), DefaultOpenAIReasoningEffort)
+ 	if wireFormat == llm.FormatOpenAI {
+ 		// Keep the compatibility layer outside quotaAwareTransport so the LLM
+diff --git a/db/codex_auth.go b/db/codex_auth.go
+new file mode 100644
+index 0000000..0087aca
+--- /dev/null
++++ b/db/codex_auth.go
+@@ -0,0 +1,27 @@
++package db
++
++import "strings"
++
++// UpdateLLMProfileKey replaces one profile's key (sealed like every other
++// key), leaving the key hint and every other column as they are. It serves
++// tokens that rotate while the server runs — the ChatGPT sign-in of a
++// codex-chatgpt profile, which OpenAI re-issues on every refresh — so the
++// next restart starts from the current token instead of one that has been
++// rotated out. A missing profile is not an error: the sign-in has nowhere to go.
++func (d *DB) UpdateLLMProfileKey(id int64, key string) error {
++	sealed, err := sealSecret(colLLMKey, strings.TrimSpace(key))
++	if err != nil {
++		return err
++	}
++	_, err = d.Exec(`UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, sealed, id)
++	return err
++}
++
++// SetLLMProfileKeyHint replaces the non-secret label shown for a profile's
++// key. SaveProfile derives it from the key's last characters; a profile whose
++// key is not an API key (the ChatGPT sign-in of a codex-chatgpt profile)
++// labels itself by account instead.
++func (d *DB) SetLLMProfileKeyHint(id int64, hint string) error {
++	_, err := d.Exec(`UPDATE llm_profiles SET api_key_hint=$2 WHERE id=$1`, id, strings.TrimSpace(hint))
++	return err
++}
+diff --git a/db/migrations/codex_chatgpt_profiles.sql b/db/migrations/codex_chatgpt_profiles.sql
+new file mode 100644
+index 0000000..6a9c036
+--- /dev/null
++++ b/db/migrations/codex_chatgpt_profiles.sql
+@@ -0,0 +1,7 @@
++-- ChatGPT / Codex subscription profiles (format codex-chatgpt): the key column
++-- holds the sealed ChatGPT sign-in instead of an API key. The idempotent
++-- schema supplies the same constraint; this migration records the feature
++-- version for existing installs.
++ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
++ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_format_check
++    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway','codex-chatgpt'));
+diff --git a/db/schema.sql b/db/schema.sql
+index e36a19c..f398701 100644
+--- a/db/schema.sql
++++ b/db/schema.sql
+@@ -391,7 +391,7 @@ CREATE TABLE IF NOT EXISTS settings (
+ CREATE TABLE IF NOT EXISTS llm_profiles (
+     id               BIGSERIAL PRIMARY KEY,
+     name             TEXT NOT NULL UNIQUE,
+-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway')),
++    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway','codex-chatgpt')),
+     base_url         TEXT,
+     proxy            TEXT,
+     model            TEXT NOT NULL,
+@@ -456,7 +456,7 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL
+ -- Runs at every startup, idempotent: drop the old CHECK first, then create the current format CHECK.
+ ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
+ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
+-    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway'));
++    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway','codex-chatgpt'));
+ 
+ -- Output cap and its field name; backfills old databases. Defaults 0 / '' = send no cap and keep the max_tokens field name;
+ -- old configs behave exactly as before.
+diff --git a/docs/codex-subscription.md b/docs/codex-subscription.md
+new file mode 100644
+index 0000000..d44a8dc
+--- /dev/null
++++ b/docs/codex-subscription.md
+@@ -0,0 +1,389 @@
++# ChatGPT / Codex subscription as an LLM provider for ARTEX
++
++This add-on gives ARTEX a new provider format, **ChatGPT / Codex subscription**, that runs on
++your ChatGPT subscription (Plus, Pro, Business, Enterprise, Edu) through OpenAI's Codex service
++instead of an OpenAI API key. There is no API key and no per-token billing; your plan's usage
++limits apply.
++
++It is written as an isolated add-on: nearly all of the code lives in new files, and the changes
++to existing ARTEX files add up to about 200 lines of small hooks. That keeps merging updates
++from the main ARTEX repository straightforward (see [Keeping up to date](#keeping-up-to-date)).
++
++---
++
++## Contents
++
++1. [Before you start](#before-you-start)
++2. [Install from scratch](#install-from-scratch)
++3. [Sign in and use it](#sign-in-and-use-it)
++4. [Headless setup without the UI (optional)](#headless-setup-without-the-ui-optional)
++5. [How it works](#how-it-works)
++6. [Keeping up to date](#keeping-up-to-date)
++7. [Removing the add-on](#removing-the-add-on)
++8. [Troubleshooting](#troubleshooting)
++9. [Limitations and caveats](#limitations-and-caveats)
++10. [What changed in the repository](#what-changed-in-the-repository)
++11. [Running the tests](#running-the-tests)
++
++---
++
++## Before you start
++
++- **A ChatGPT subscription with Codex access.** Plus, Pro, Business, Enterprise or Edu. A free
++  account does not include Codex.
++- **A browser you can sign in with ChatGPT in.** The sign-in is a device login: ARTEX shows a
++  link and a one-time code, you enter the code on OpenAI's page.
++- **The same requirements as ARTEX itself**: Docker and Docker Compose for the recommended
++  install, ports 8787 (console) and 8788 free. See `INSTALL.md` for details.
++- **Git** if you apply the patch to a fresh checkout (recommended, because it makes updates easy).
++
++> This integration is **not an official OpenAI API**. It uses the same sign-in and backend as the
++> Codex CLI. OpenAI tolerates third-party clients there today, but can change the backend at any
++> time, and your account and plan terms apply. Keep a normal API-key profile as a fallback if your
++> work must not be interrupted.
++
++---
++
++## Install from scratch
++
++### Step 0: get the patched source
++
++You need the ARTEX source with the add-on applied. Pick one of the two ways below.
++
++**Way A, recommended: apply the patch to a fresh checkout of ARTEX.**
++
++```bash
++git clone https://github.com/BaaRai/ARTEX.git
++cd ARTEX
++git checkout -b codex-subscription          # your own branch, main stays untouched
++git am /path/to/0001-Add-ChatGPT-Codex-subscription-as-an-LLM-provider.patch
++```
++
++`git am` applies the change as one commit and keeps its description. If ARTEX has moved on since
++the patch was made and the apply stops with a conflict, run `git am -3` instead and resolve the
++few marked lines (they are the hook lines listed under [What changed](#what-changed-in-the-repository)),
++then `git am --continue`.
++
++**Way B: use the full source archive.**
++
++Unpack `ARTEX-codex-subscription-src.tar.gz` and `cd` into the folder it creates. It already
++contains the add-on. This way has no git history, so applying later updates means downloading a
++new archive or switching to Way A.
++
++If you want to keep this checkout for a long time, fork ARTEX on GitHub, add your fork as `origin`
++and push the branch; that makes [Keeping up to date](#keeping-up-to-date) a two-command job.
++
++### Step 1: install ARTEX from this checkout
++
++The add-on is compiled into ARTEX, so you install exactly as the ARTEX install guide describes,
++from the folder that contains the patched source. **Prebuilt images do not include the add-on**:
++do not use `docker-compose.ghcr.yml`; build from this checkout.
++
++Option 1, one-click script:
++
++```bash
++./install.sh        # choose "1) all-Docker"
++```
++
++Option 2, Docker Compose by hand:
++
++```bash
++[ -f .env ] || cp .env.example .env
++# in .env: set POSTGRES_PASSWORD and ARTEX_RUNNER_TOKEN (openssl rand -hex 32)
++docker compose build artex artex-runner
++docker compose --profile build-only build artex-worker artex-egress-proxy
++docker compose up -d
++```
++
++Both ways take a while the first time because the images are built locally.
++
++### Step 2: first-time setup of ARTEX
++
++Open <http://localhost:8787>. On the first visit, `/setup` asks for a one-time setup token:
++
++```bash
++docker compose logs artex | grep "Setup token"
++```
++
++Paste the token and choose the console password. ARTEX is now installed and waiting for a model.
++
++---
++
++## Sign in and use it
++
++1. Sign in to the ARTEX console and open **AI & Tools → LLM** in the sidebar
++   (<http://localhost:8787/system/llm>).
++2. Click **New model profile**.
++3. Fill in a **Name**, for example `ChatGPT Plus`.
++4. Under **Format**, choose **ChatGPT / Codex subscription**. The form changes: the endpoint is
++   fixed (`https://chatgpt.com/backend-api/codex`), and the API-key field is replaced by a
++   **Sign in with ChatGPT** button.
++5. Click **Sign in with ChatGPT**. ARTEX shows a link and a one-time code.
++6. Open the link, sign in with the ChatGPT account of your subscription, and enter the code.
++   If you use a proxy to reach OpenAI, enter it in the profile's **Proxy** field *before* starting
++   the sign-in.
++7. ARTEX notices within a few seconds and shows **Signed in: ChatGPT sign-in · your@email**.
++   The sign-in is kept in the browser's memory only until you save the profile.
++8. Click the **refresh icon next to the Model field** to load the models of your plan, and pick
++   one. You can also type a model ID by hand.
++9. Click **Test connection**. It should report `Connected` with the model's reply.
++10. Click **Create**. The sign-in is now stored encrypted in ARTEX's database, exactly like an
++    API key for other profiles.
++11. Click **Set as active** on the new profile's card. ARTEX now uses your subscription for all
++    agents that do not bind a specific profile.
++
++That is all. From here on ARTEX refreshes the sign-in by itself and keeps it across restarts.
++
++If you already use the Codex CLI on another machine, you can skip the device login: copy that
++machine's `~/.codex/auth.json` into the sign-in file described under
++[Headless setup](#headless-setup-without-the-ui-optional). In the UI, the device login is the way
++to sign in.
++
++### Using the subscription alongside other profiles
++
++The profile behaves like any other profile. You can keep API-key profiles next to it, order them
++by priority for failover, exclude the subscription from the pool, or bind it to specific agents.
++When your plan's usage limit is reached, ARTEX treats the profile as exhausted for that time and
++fails over to the next profile, so a task does not stall on a limit that only resets after hours.
++
++---
++
++## Headless setup without the UI (optional)
++
++For a server you configure only through `.env`, set the provider to the subscription format and
++hand it a sign-in. The sign-in blob is JSON; the simplest source is the Codex CLI's `auth.json`
++from a machine where you ran `codex login`.
++
++```dotenv
++ARTEX_LLM_PROVIDER=codex-chatgpt
++ARTEX_LLM_MODEL=<model ID your plan offers>   # as shown by the Codex CLI or the ChatGPT Codex page
++ARTEX_LLM_API_KEY=<contents of ~/.codex/auth.json, on one line>
++# Recommended: keep the sign-in in a file so refreshed tokens survive restarts.
++ARTEX_CODEX_AUTH_FILE=/opt/artex/data/codex-auth.json
++```
++
++Notes:
++
++- Put the contents of `auth.json` into the file named by `ARTEX_CODEX_AUTH_FILE` (preferred) or
++  into `ARTEX_LLM_API_KEY`, not both. With only the variable, the sign-in still works but may need to
++  be redone after a restart, because OpenAI rotates the refresh token and the variable cannot be
++  updated. Mount the file as a volume in Docker.
++- Do **not** point `ARTEX_CODEX_AUTH_FILE` at the Codex CLI's own `auth.json`: the CLI rewrites
++  that file independently. Use a copy.
++- Without the UI there is no device login; the model ID has to be entered by hand.
++
++`ARTEX_LLM_PROVIDER` configured this way is the fallback used while no profile is active in the
++database. A profile created in the UI takes precedence once it is set active.
++
++---
++
++## How it works
++
++- **Sign-in.** A standard OAuth device login against `auth.openai.com` with the public client ID
++  of the Codex CLI, the same flow `codex login --device` uses. ARTEX never sees your password.
++- **Storage.** The resulting tokens are stored as the profile's "key", sealed at rest with
++  ARTEX's secret key like every API key. They are never sent back to the browser after saving;
++  the UI only shows the label `ChatGPT sign-in · <email>`.
++- **Requests.** On the wire the profile is the OpenAI *Responses* format that ARTEX already
++  speaks, pointed at the subscription backend. The add-on adds the account's bearer token and
++  account header, and shapes each request the way the backend requires (`store=false`,
++  `stream=true`, non-empty `instructions`, list `input`). Calls that ask for a single JSON reply
++  (side questions, context compaction, the dreamer pass) get the stream assembled back into JSON.
++- **Refresh.** Access tokens expire. The add-on refreshes them shortly before expiry and once
++  more if the backend rejects a token, then writes the new tokens back to the profile (or the
++  sign-in file). All agents sharing a profile share one refresh, so the refresh token is never
++  used twice. A refresh token OpenAI no longer accepts is reported as "sign in again" and the
++  profile fails over instead of retrying.
++- **Model list.** The Model field's refresh button asks the backend which models your plan may
++  use.
++- **Fixed endpoint.** A base URL typed into the form is ignored; the sign-in can only ever be
++  sent to OpenAI's backend. A proxy is still honoured.
++
++---
++
++## Keeping up to date
++
++The add-on lives in one commit on top of ARTEX's `main`. To take in new ARTEX releases:
++
++```bash
++cd ARTEX
++git remote add upstream https://github.com/BaaRai/ARTEX.git   # once
++git fetch upstream
++git merge upstream/main                                        # or: git rebase upstream/main
++```
++
++Then rebuild and restart exactly as for a normal update: `./update.sh` from this checkout, or the
++two `docker compose … build` commands from the install guide followed by `docker compose up -d`.
++Your database, profiles and sign-in are kept.
++
++Because the add-on touches existing files only in a few short places, a merge normally completes
++by itself. If git reports a conflict, it will be in one of the hook lines listed below; keep both
++sides (ARTEX's new lines plus the `codex-chatgpt` case next to them) and run
++`git add -A && git merge --continue`. Then run the tests in [Running the tests](#running-the-tests).
++
++ARTEX releases roughly every two weeks. `update.sh` runs `git pull --ff-only`, so it works on
++this branch as long as you merge upstream first as shown above.
++
++If you keep the branch on your own GitHub fork, a scheduled workflow can do the merge for you.
++Save this as `.github/workflows/sync-upstream.yml` in the fork (it is not part of the patch):
++
++```yaml
++name: Sync with upstream ARTEX
++on:
++  schedule: [{ cron: "0 6 * * *" }]
++  workflow_dispatch:
++permissions: contents: write
++jobs:
++  sync:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++        with: { fetch-depth: 0, ref: codex-subscription }
++      - run: |
++          git config user.name "github-actions[bot]"
++          git config user.email "github-actions[bot]@users.noreply.github.com"
++          git remote add upstream https://github.com/BaaRai/ARTEX.git
++          git fetch upstream
++          if git merge upstream/main; then
++            git push origin codex-subscription
++          else
++            git merge --abort
++            echo "::error::Merge conflict with upstream; merge by hand"
++            exit 1
++          fi
++```
++
++On a conflict it stops without pushing, and you merge by hand.
++
++---
++
++## Removing the add-on
++
++1. In **AI & Tools → LLM**, set another profile active, then delete the ChatGPT subscription
++   profiles.
++2. Switch the checkout back to stock ARTEX (`git checkout main && git pull`, or clone anew) and
++   rebuild.
++3. The add-on added one database migration. A stock ARTEX build refuses to start on a database
++   that records a migration it does not know, so remove that record once:
++
++   ```bash
++   docker compose exec -T postgres psql -U artex -d artex -c \
++     "DELETE FROM schema_migrations WHERE name='codex_chatgpt_profiles.sql';"
++   ```
++
++   (Use the database user and name from your `.env` if they differ.) The migration itself only
++   widened the list of allowed profile formats, which stock ARTEX accepts.
++
++---
++
++## Troubleshooting
++
++**"Sign in with ChatGPT" reports an error immediately.**
++The server could not reach `auth.openai.com`. Check the ARTEX container's internet access, or set a
++proxy in the profile's **Proxy** field before signing in. ARTEX refuses proxy URLs that point at
++private or local addresses unless they are listed in `ARTEX_LLM_PRIVATE_ENDPOINTS`.
++
++**The sign-in page does not accept the code.**
++Codes expire after 15 minutes. Click **Sign in with ChatGPT** again for a new code. Enter the code
++on the page exactly as shown, with the dash.
++
++**Signed in, but "Test connection" fails with "sign in again".**
++OpenAI rejected the refresh token. This happens when the same sign-in is also used and refreshed
++by another program at the same time (for example the Codex CLI sharing the same
++`ARTEX_CODEX_AUTH_FILE`). Sign in again and give ARTEX its own sign-in.
++
++**"Test connection" fails with HTTP 403 or an HTML error page.**
++OpenAI's edge is refusing the request. Set the profile's **User-Agent** (advanced settings) to a
++value OpenAI accepts, or route the profile through a proxy in a supported region.
++
++**"The usage limit has been reached."**
++Your plan's Codex limit for the current window is used up. ARTEX fails over to the next profile if
++one exists; otherwise tasks wait until the limit resets. The reset time is in the message.
++
++**The model list is empty or loading fails.**
++Load the list again after a successful sign-in; the backend occasionally answers slowly. You can
++always type the model ID that the Codex CLI or the ChatGPT Codex page shows for your plan.
++
++**"device sign-in is not available for this ChatGPT account".**
++OpenAI does not offer device login for this account (some Enterprise workspaces). Sign in on a
++machine with the Codex CLI (`codex login`) and use `auth.json` as described in the headless setup.
++
++**The profile shows "No Key configured".**
++The profile was saved without a sign-in. Edit it, sign in, and save again.
++
++---
++
++## Limitations and caveats
++
++- **Unofficial integration.** The backend is not a public API and OpenAI can change it without
++  notice. If it does, the endpoint, issuer and headers can be overridden with environment variables
++  (`ARTEX_CODEX_ISSUER`, `ARTEX_CODEX_BACKEND_URL`, `ARTEX_CODEX_ORIGINATOR`,
++  `ARTEX_CODEX_OPENAI_BETA`) without a code change.
++- **Plan limits apply.** Requests count against your ChatGPT plan's Codex usage. Heavy autonomous
++  runs can exhaust a Plus or Pro limit faster than interactive use.
++- **One sign-in per profile.** Each subscription profile holds one ChatGPT account. Two profiles
++  with the same account are two separate sign-ins.
++- **The sign-in is a credential.** Anyone with access to the ARTEX database *and* its secret key
++  can use the signed-in account. Treat backups accordingly.
++- **Add-on labels are English only.** The new texts in the settings form are not translated, so
++  the add-on does not have to touch ARTEX's translation files (which change often upstream).
++- **Terms.** Using a subscription outside OpenAI's own apps is your responsibility under the
++  OpenAI terms for your account.
++
++---
++
++## What changed in the repository
++
++New files (all of the add-on's logic):
++
++| File | Purpose |
++|---|---|
++| `agent/codex_gateway.go` | Sign-in protocol, token refresh and shared state, request shaping, stream assembly, model list |
++| `server/codex_login.go` | The two sign-in HTTP endpoints, model listing for the format, write-back of refreshed tokens |
++| `db/codex_auth.go` | Store refreshed tokens / the account label on a profile |
++| `db/migrations/codex_chatgpt_profiles.sql` | Allow the new profile format in the database |
++| `web/src/app/(main)/system/llm/_components/codex-sign-in.tsx` | The sign-in UI in the profile form |
++| `agent/codex_gateway_test.go`, `server/codex_login_test.go`, `web/.../_state/codex-subscription.test.mjs` | Tests |
++| `docs/codex-subscription.md` | This document |
++
++Existing files, each changed only by small hooks:
++
++| File | Change |
++|---|---|
++| `agent/provider.go` | The `codex-chatgpt` cases in the environment and form config paths, the provider name, and the transport hook in `NewProvider` |
++| `server/server.go` | The two routes; the sign-in identity on profiles built from the database; the same for the connection test |
++| `server/server_mgmt.go` | Validation when saving the profile; the model-list branch; attaching the token write-back to guarded providers |
++| `db/schema.sql` | The allowed-format list (two lines) |
++| `telemetry/genai.go` | Provider name for telemetry (two lines) |
++| `web/src/lib/types.ts`, `web/src/lib/api.ts` | The new format value; the two API calls |
++| `web/src/app/(main)/system/llm/page.tsx` and its `_state/` files | The format in the dropdown and the form behaviour |
++| `.env.example` | Documented environment variables |
++
++No existing behaviour is changed for the other formats: every hook is keyed on the new format.
++
++---
++
++## Running the tests
++
++Go, from the checkout (the server tests need PostgreSQL; without `ARTEX_PG_DSN` they skip):
++
++```bash
++export ARTEX_PG_DSN='postgres://user:password@localhost:5432/artex?sslmode=disable'
++go test ./agent/ -run 'Codex' -count=1
++go test ./server/ -run 'Codex' -count=1
++go test ./agent/ ./server/ ./db/ ./llmpool/ ./llmpolicy/ ./telemetry/
++```
++
++Web:
++
++```bash
++cd web && npm ci
++npx tsc --noEmit -p tsconfig.json
++npm run test:reducers
++npm run test:i18n
++```
++
++The agent tests run the whole path against a simulated OpenAI sign-in server and subscription
++backend: device login, token exchange and rotation, refresh before expiry and on rejection (once,
++under concurrency), request shaping, stream assembly, usage-limit mapping and the model list. The
++server tests cover the HTTP endpoints and, with a database, the complete life of a saved profile.
+diff --git a/server/codex_login.go b/server/codex_login.go
+new file mode 100644
+index 0000000..44c7770
+--- /dev/null
++++ b/server/codex_login.go
+@@ -0,0 +1,173 @@
++package server
++
++// ChatGPT / Codex subscription profiles (format codex-chatgpt): the sign-in
++// endpoints and the pieces the generic profile handlers need. The protocol
++// itself — device login, token refresh, request shaping — lives in
++// agent/codex_gateway.go; this file only wires it to HTTP and the profile store.
++
++import (
++	"net/http"
++	"net/url"
++	"strings"
++
++	"github.com/Autumn-27/artex/agent"
++	"github.com/Autumn-27/artex/db"
++)
++
++// codexFormat is the profile format value of a ChatGPT subscription.
++const codexFormat = "codex-chatgpt"
++
++// codexLoginRequest is the body of both sign-in calls. The proxy is optional
++// and follows the same rules as a profile's proxy; device_auth_id and
++// user_code come from the start reply and are presented on every poll.
++type codexLoginRequest struct {
++	Proxy        string `json:"proxy"`
++	DeviceAuthID string `json:"device_auth_id"`
++	UserCode     string `json:"user_code"`
++}
++
++// codexAuthClient builds the HTTP client for calls to OpenAI's sign-in server:
++// through the model URL guard, via the optional proxy. The returned function
++// releases the transport's connections when the call is done.
++func (s *Server) codexAuthClient(r *http.Request, proxy string) (*http.Client, func(), error) {
++	guard := newModelURLGuard(s)
++	var proxyURL *url.URL
++	if p := strings.TrimSpace(proxy); p != "" {
++		var err error
++		if proxyURL, err = guard.validateURL(r.Context(), p, "proxy"); err != nil {
++			return nil, nil, err
++		}
++	}
++	transport := s.modelTransport(guard, proxyURL)
++	client, err := agent.CodexAuthClient(transport, "")
++	if err != nil {
++		transport.CloseIdleConnections()
++		return nil, nil, err
++	}
++	return client, transport.CloseIdleConnections, nil
++}
++
++// pgCodexLoginStart begins a device login. The reply names the page to open
++// and the one-time code to enter there. Nothing is kept on the server: the
++// browser holds device_auth_id and presents it to pgCodexLoginPoll.
++func (s *Server) pgCodexLoginStart(w http.ResponseWriter, r *http.Request) {
++	var req codexLoginRequest
++	if err := decode(w, r, &req); err != nil {
++		writeErr(w, 400, err.Error())
++		return
++	}
++	client, done, err := s.codexAuthClient(r, req.Proxy)
++	if err != nil {
++		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
++		return
++	}
++	defer done()
++	login, err := agent.StartCodexLogin(r.Context(), client)
++	if err != nil {
++		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
++		return
++	}
++	writeJSON(w, 200, map[string]any{
++		"ok": true, "login_url": login.LoginURL, "user_code": login.UserCode,
++		"device_auth_id": login.DeviceAuthID, "interval": login.Interval, "expires_in": login.ExpiresIn,
++	})
++}
++
++// pgCodexLoginPoll reports whether the user finished the device login. Until
++// then the reply is pending and the browser polls again after the start
++// reply's interval; once it is complete the reply carries the sign-in blob,
++// which the browser submits as the profile's key when the profile is saved
++// (the server seals it like any API key).
++func (s *Server) pgCodexLoginPoll(w http.ResponseWriter, r *http.Request) {
++	var req codexLoginRequest
++	if err := decode(w, r, &req); err != nil {
++		writeErr(w, 400, err.Error())
++		return
++	}
++	client, done, err := s.codexAuthClient(r, req.Proxy)
++	if err != nil {
++		writeJSON(w, 200, map[string]any{"ok": false, "status": "error", "error": err.Error()})
++		return
++	}
++	defer done()
++	blob, pending, err := agent.PollCodexLogin(r.Context(), client, req.DeviceAuthID, req.UserCode)
++	switch {
++	case err != nil:
++		writeJSON(w, 200, map[string]any{"ok": false, "status": "error", "error": err.Error()})
++	case pending:
++		writeJSON(w, 200, map[string]any{"ok": true, "status": "pending"})
++	default:
++		writeJSON(w, 200, map[string]any{"ok": true, "status": "complete", "auth": blob, "hint": agent.CodexAuthHint(blob)})
++	}
++}
++
++// pgListCodexModels answers POST /api/llm/models for the codex-chatgpt
++// format. The backend publishes the plan's models under its own shape, with
++// the account's sign-in rather than an API key, so the generic list path
++// does not apply. blob is the sign-in from the form or, when the form is
++// empty, the stored profile's.
++func (s *Server) pgListCodexModels(w http.ResponseWriter, r *http.Request, blob, proxy string) {
++	if strings.TrimSpace(blob) == "" {
++		writeJSON(w, 200, map[string]any{"ok": false, "error": "sign in with ChatGPT first"})
++		return
++	}
++	guard := newModelURLGuard(s)
++	var proxyURL *url.URL
++	if p := strings.TrimSpace(proxy); p != "" {
++		var err error
++		if proxyURL, err = guard.validateURL(r.Context(), p, "proxy"); err != nil {
++			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
++			return
++		}
++	}
++	transport := s.modelTransport(guard, proxyURL)
++	defer transport.CloseIdleConnections()
++	cfg := agent.Config{Format: agent.FormatCodexChatGPT, APIKey: blob, HTTPTransport: transport}
++	models, limits, err := cfg.CodexModels(r.Context())
++	if err != nil {
++		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
++		return
++	}
++	result := map[string]any{"ok": true, "models": models}
++	if len(limits) > 0 {
++		result["limits"] = limits
++	}
++	writeJSON(w, 200, result)
++}
++
++// attachCodexAuthSink connects a codex-chatgpt config that belongs to a
++// stored profile (Config.CodexAuthID from agent.CodexProfileAuthID) to that
++// profile row, so refreshed tokens survive a restart.
++func (s *Server) attachCodexAuthSink(cfg *agent.Config) {
++	if cfg.Format != agent.FormatCodexChatGPT || s.m == nil || s.m.pg == nil {
++		return
++	}
++	id, ok := agent.CodexProfileIDFromAuthID(cfg.CodexAuthID)
++	if !ok {
++		return
++	}
++	cfg.CodexAuthSink = codexProfileSink{pg: s.m.pg, id: id}
++}
++
++// codexProfileSink writes refreshed sign-in tokens back to their profile.
++type codexProfileSink struct {
++	pg *db.DB
++	id int64
++}
++
++// SaveCodexAuth updates the profile unless it was deleted, switched to
++// another format, or signed in again in the meantime: a newer sign-in is
++// never overwritten by tokens refreshed from the previous one.
++func (s codexProfileSink) SaveCodexAuth(expectRefreshToken, blob string) error {
++	current, err := s.pg.ProfileByID(s.id)
++	if err != nil {
++		return err
++	}
++	if current == nil || current.Format != codexFormat {
++		return nil
++	}
++	if a, err := agent.ParseCodexAuth(current.APIKey); err == nil && a.RefreshToken != expectRefreshToken {
++		return nil
++	}
++	return s.pg.UpdateLLMProfileKey(s.id, blob)
++}
+diff --git a/server/codex_login_test.go b/server/codex_login_test.go
+new file mode 100644
+index 0000000..0cb7b3a
+--- /dev/null
++++ b/server/codex_login_test.go
+@@ -0,0 +1,425 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Autumn-27/artex/agent"
++	"github.com/Autumn-27/artex/db"
++	"github.com/Autumn-27/norma/llm"
++)
++
++// codexFake plays OpenAI's sign-in server and the subscription backend for the
++// handler tests. It is deliberately small: the protocol itself is covered in
++// agent/codex_gateway_test.go; here it only has to be realistic enough for the
++// server's HTTP paths (sign-in endpoints, model list, connection test, saved
++// profile).
++type codexFake struct {
++	auth      *httptest.Server
++	backend   *httptest.Server
++	mu        sync.Mutex
++	seq       int
++	valid     map[string]bool // access tokens the backend accepts
++	issued    int             // sign-ins issued
++	done      bool            // device login finished
++	models    int             // /models calls
++	replies   int             // /responses calls
++	noRefresh bool            // the refresh token was revoked: refresh answers invalid_grant
++	// pfx makes every fake's tokens unique, so tests never share the agent
++	// package's token state (keyed by the sign-in blob when no profile is named).
++	pfx string
++}
++
++func newCodexFake(t *testing.T) *codexFake {
++	f := &codexFake{valid: map[string]bool{}, pfx: fmt.Sprintf("t%d-", time.Now().UnixNano())}
++	f.auth = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/api/accounts/deviceauth/usercode":
++			io.WriteString(w, `{"device_auth_id":"dev-1","user_code":"CODE-1","interval":"1"}`)
++		case "/api/accounts/deviceauth/token":
++			var poll struct {
++				DeviceAuthID string `json:"device_auth_id"`
++				UserCode     string `json:"user_code"`
++			}
++			_ = json.NewDecoder(r.Body).Decode(&poll)
++			if poll.DeviceAuthID != "dev-1" || poll.UserCode != "CODE-1" {
++				w.WriteHeader(http.StatusBadRequest) // unknown login
++				return
++			}
++			f.mu.Lock()
++			done := f.done
++			f.mu.Unlock()
++			if !done {
++				w.WriteHeader(http.StatusForbidden)
++				return
++			}
++			io.WriteString(w, `{"authorization_code":"c1","code_verifier":"v1"}`)
++		case "/oauth/token":
++			body, _ := io.ReadAll(r.Body)
++			f.mu.Lock()
++			defer f.mu.Unlock()
++			if strings.Contains(string(body), "grant_type=refresh_token") {
++				if f.noRefresh || !strings.Contains(string(body), "refresh_token="+f.pfx+"r1") {
++					w.WriteHeader(http.StatusBadRequest)
++					io.WriteString(w, `{"error":"invalid_grant"}`)
++					return
++				}
++				delete(f.valid, f.pfx+"a1")
++				f.valid[f.pfx+"a2"] = true
++				io.WriteString(w, fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expires_in":3600}`, f.pfx+"a2", f.pfx+"r2"))
++				return
++			}
++			f.seq++
++			f.issued++
++			f.valid[f.pfx+fmt.Sprintf("a%d", f.seq)] = true
++			io.WriteString(w, fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"id_token":"%s","expires_in":3600}`, f.pfx+fmt.Sprintf("a%d", f.seq), f.pfx+fmt.Sprintf("r%d", f.seq), codexFakeJWT))
++		default:
++			w.WriteHeader(http.StatusNotFound)
++		}
++	}))
++	f.backend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		f.mu.Lock()
++		valid := f.valid[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
++		f.mu.Unlock()
++		if !valid || r.Header.Get("ChatGPT-Account-ID") != "acct-1" {
++			w.WriteHeader(http.StatusUnauthorized)
++			io.WriteString(w, `{"error":{"message":"token_expired"}}`)
++			return
++		}
++		switch {
++		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
++			f.mu.Lock()
++			f.models++
++			f.mu.Unlock()
++			io.WriteString(w, `{"models":[{"slug":"gpt-codex-test","context_window":400000,"max_output_tokens":128000}]}`)
++		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/responses"):
++			f.mu.Lock()
++			f.replies++
++			f.mu.Unlock()
++			w.Header().Set("Content-Type", "text/event-stream")
++			io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n"+
++				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n")
++		default:
++			w.WriteHeader(http.StatusNotFound)
++		}
++	}))
++	t.Cleanup(f.auth.Close)
++	t.Cleanup(f.backend.Close)
++	return f
++}
++
++// codexFakeJWT carries the account id and email claims the gateway reads.
++const codexFakeJWT = "eyJhbGciOiJub25lIn0.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LTEiLCJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20ifQ.sig"
++
++func (f *codexFake) use(t *testing.T) {
++	t.Helper()
++	t.Setenv(agent.EnvCodexIssuer, f.auth.URL)
++	t.Setenv(agent.EnvCodexBackendURL, f.backend.URL+"/backend-api/codex")
++}
++
++// blob is a sign-in blob the fake backend accepts.
++func (f *codexFake) blob(t *testing.T) string {
++	t.Helper()
++	// SavedAt is unique per fake: a provider built from this blob is never
++	// confused with an earlier test's sign-in.
++	blob, err := (agent.CodexAuth{AuthMode: "chatgpt", AccessToken: f.pfx + "a1", RefreshToken: f.pfx + "r1", IDToken: codexFakeJWT,
++		AccountID: "acct-1", Email: "user@example.com", ExpiresAt: 1, SavedAt: time.Now().UnixNano()}).Blob()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.mu.Lock()
++	f.valid[f.pfx+"a1"] = true
++	f.seq = 1
++	f.mu.Unlock()
++	return blob
++}
++
++func codexTestServer(t *testing.T) *Server {
++	t.Helper()
++	m, err := NewManager(t.TempDir(), "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { m.Close() })
++	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
++	s.allowLoopbackModels = true // the fakes listen on loopback (test-only guard seam)
++	return s
++}
++
++func call(t *testing.T, handler http.HandlerFunc, body any) (int, map[string]any) {
++	t.Helper()
++	raw, err := json.Marshal(body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req := httptest.NewRequest(http.MethodPost, "/api/llm/x", bytes.NewReader(raw))
++	req.Header.Set("Content-Type", "application/json")
++	rec := httptest.NewRecorder()
++	handler(rec, req)
++	var out map[string]any
++	_ = json.Unmarshal(rec.Body.Bytes(), &out)
++	return rec.Code, out
++}
++
++// The device login: start → pending → complete, with the sign-in blob handed
++// to the browser exactly once.
++func TestCodexLoginHandlers(t *testing.T) {
++	f := newCodexFake(t)
++	f.use(t)
++	s := codexTestServer(t)
++
++	code, out := call(t, s.pgCodexLoginStart, map[string]any{})
++	if code != 200 || out["ok"] != true || out["login_url"] != f.auth.URL+"/codex/device" || out["user_code"] != "CODE-1" || out["device_auth_id"] != "dev-1" || out["interval"] != float64(1) {
++		t.Fatalf("start: HTTP %d %v", code, out)
++	}
++	poll := func() map[string]any {
++		_, out := call(t, s.pgCodexLoginPoll, map[string]any{"device_auth_id": out["device_auth_id"], "user_code": "CODE-1"})
++		return out
++	}
++	if pending := poll(); pending["ok"] != true || pending["status"] != "pending" || pending["auth"] != nil {
++		t.Fatalf("pending poll: %v", pending)
++	}
++	f.mu.Lock()
++	f.done = true
++	f.mu.Unlock()
++	done := poll()
++	if done["ok"] != true || done["status"] != "complete" || done["auth"] == "" {
++		t.Fatalf("complete poll: %v", done)
++	}
++	a, err := agent.ParseCodexAuth(done["auth"].(string))
++	if err != nil || a.AccessToken == "" || a.RefreshToken == "" || a.AccountID != "acct-1" || a.Email != "user@example.com" {
++		t.Fatalf("sign-in blob: %+v err=%v", a, err)
++	}
++	if done["hint"] != "ChatGPT sign-in · user@example.com" {
++		t.Fatalf("hint=%v", done["hint"])
++	}
++	// Malformed bodies are client errors; a proxy the guard refuses is reported, not dialed.
++	if code, _ := call(t, s.pgCodexLoginPoll, map[string]any{"device_auth_id": "", "user_code": "x"}); code != 200 {
++		t.Fatalf("empty poll: HTTP %d", code)
++	}
++	req := httptest.NewRequest(http.MethodPost, "/api/llm/codex/login", strings.NewReader("{not json"))
++	rec := httptest.NewRecorder()
++	s.pgCodexLoginStart(rec, req)
++	if rec.Code != http.StatusBadRequest {
++		t.Fatalf("invalid JSON: HTTP %d", rec.Code)
++	}
++	s.allowLoopbackModels = false
++	_, refused := call(t, s.pgCodexLoginStart, map[string]any{"proxy": "http://127.0.0.1:9"})
++	if refused["ok"] != false || refused["error"] == "" {
++		t.Fatalf("a loopback proxy was accepted: %v", refused)
++	}
++	s.allowLoopbackModels = true
++	_, bad := call(t, s.pgCodexLoginPoll, map[string]any{"device_auth_id": "dev-x", "user_code": "nope"})
++	if bad["ok"] != false || bad["status"] != "error" {
++		t.Fatalf("unknown login: %v", bad)
++	}
++}
++
++// POST /api/llm/models for the subscription format: with the form's sign-in,
++// with the stored profile's, and the message when there is none.
++func TestCodexListModelsHandler(t *testing.T) {
++	f := newCodexFake(t)
++	f.use(t)
++	s := codexTestServer(t)
++	blob := f.blob(t)
++
++	_, out := call(t, s.pgListModels, map[string]any{"provider": "codex-chatgpt", "api_key": blob, "base_url": ""})
++	if out["ok"] != true {
++		t.Fatalf("list models: %v", out)
++	}
++	models, _ := out["models"].([]any)
++	if len(models) != 1 || models[0] != "gpt-codex-test" {
++		t.Fatalf("models=%v", out["models"])
++	}
++	if limits, _ := out["limits"].(map[string]any); limits["gpt-codex-test"].(map[string]any)["context_window"] != float64(400000) {
++		t.Fatalf("limits=%v", out["limits"])
++	}
++	// A typed base URL never redirects the request: the endpoint is fixed.
++	if _, out = call(t, s.pgListModels, map[string]any{"provider": "codex-chatgpt", "api_key": blob, "base_url": "https://attacker.example/v1"}); out["ok"] != true {
++		t.Fatalf("typed base URL broke the fixed endpoint: %v", out)
++	}
++	if _, out = call(t, s.pgListModels, map[string]any{"provider": "codex-chatgpt", "api_key": ""}); out["ok"] != false || !strings.Contains(out["error"].(string), "sign in with ChatGPT") {
++		t.Fatalf("missing sign-in: %v", out)
++	}
++	if _, out = call(t, s.pgListModels, map[string]any{"provider": "codex-chatgpt", "api_key": "sk-not-a-sign-in"}); out["ok"] != false {
++		t.Fatalf("an API key listed subscription models: %v", out)
++	}
++	f.mu.Lock()
++	calls := f.models
++	f.mu.Unlock()
++	if calls != 2 {
++		t.Fatalf("model list calls=%d", calls)
++	}
++}
++
++// The connection test button for a draft subscription profile, through the
++// real provider stack (agentcore run) and the server's URL guard.
++func TestCodexConnectionTest(t *testing.T) {
++	f := newCodexFake(t)
++	f.use(t)
++	s := codexTestServer(t)
++	blob := f.blob(t)
++	code, out := call(t, s.testLLM, map[string]any{"provider": "codex-chatgpt", "model": "gpt-codex-test", "api_key": blob})
++	if code != 200 || out["ok"] != true || out["reply"] != "OK" {
++		t.Fatalf("connection test: HTTP %d %v", code, out)
++	}
++	_, out = call(t, s.testLLM, map[string]any{"provider": "codex-chatgpt", "model": "gpt-codex-test", "api_key": "sk-not-a-sign-in"})
++	if out["ok"] != false || !strings.Contains(out["error"].(string), "sign-in") {
++		t.Fatalf("API key as sign-in: %v", out)
++	}
++	// A revoked sign-in (the refresh token too): a clear failure asking for a new one.
++	f.mu.Lock()
++	f.noRefresh = true
++	delete(f.valid, f.pfx+"a1")
++	f.mu.Unlock()
++	_, out = call(t, s.testLLM, map[string]any{"provider": "codex-chatgpt", "model": "gpt-codex-test", "api_key": blob})
++	if out["ok"] != false || !strings.Contains(out["error"].(string), "sign in") {
++		t.Fatalf("revoked sign-in: %v", out)
++	}
++	f.mu.Lock()
++	f.noRefresh = false
++	f.mu.Unlock()
++	// Non-streaming profiles work too: the gateway assembles the stream.
++	_, out = call(t, s.testLLM, map[string]any{"provider": "codex-chatgpt", "model": "gpt-codex-test", "api_key": f.blob(t), "streaming": false})
++	if out["ok"] != true {
++		t.Fatalf("non-streaming test: %v", out)
++	}
++}
++
++// A saved subscription profile, end to end against the profile store: the
++// handler's validation, the stored label, the stored sign-in used by the
++// model list and the connection test, and a refresh written back to the row.
++func TestCodexSavedProfileEndToEnd(t *testing.T) {
++	skipWithoutDSN(t)
++	f := newCodexFake(t)
++	f.use(t)
++	s := codexTestServer(t)
++	if s.m.pg == nil {
++		db.SkipNoPG(t)
++	}
++	pg := s.m.pg
++	blob := f.blob(t)
++	save := func(body map[string]any) (int, map[string]any) {
++		body["name"] = "t-codex-profile"
++		body["format"] = "codex-chatgpt"
++		return call(t, s.pgSaveProfile, body)
++	}
++	cleanup := func(id float64) { _, _ = pg.Exec(`DELETE FROM llm_profiles WHERE id=$1`, int64(id)) }
++
++	// Validation: no sign-in, an API key instead of a sign-in, no model.
++	for name, body := range map[string]map[string]any{
++		"no sign-in":   {"model": "gpt-codex-test", "api_key": ""},
++		"api key":      {"model": "gpt-codex-test", "api_key": "sk-live-abcdefghijklmnopqrstuvwxyz"},
++		"broken blob":  {"model": "gpt-codex-test", "api_key": "{\"access_token\":"},
++		"no model":     {"api_key": blob},
++		"garbage json": {"model": "m", "api_key": "not json"},
++	} {
++		if code, out := save(body); code != http.StatusBadRequest {
++			cleanup(0)
++			t.Fatalf("%s: accepted with HTTP %d %v", name, code, out)
++		}
++	}
++	code, out := save(map[string]any{"model": "gpt-codex-test", "api_key": blob, "base_url": "https://attacker.example/v1"})
++	if code != 200 {
++		t.Fatalf("save: HTTP %d %v", code, out)
++	}
++	id := int64(out["id"].(float64))
++	t.Cleanup(func() { cleanup(float64(id)) })
++	stored, err := pg.ProfileByID(id)
++	if err != nil || stored == nil {
++		t.Fatalf("stored profile: %v %v", stored, err)
++	}
++	if stored.Format != "codex-chatgpt" || stored.APIKey != blob || stored.BaseURL != agent.CodexBackendURL() {
++		t.Fatalf("stored profile: format=%q base=%q key=%q", stored.Format, stored.BaseURL, stored.APIKey)
++	}
++	var hint string
++	if err := pg.QueryRow(`SELECT api_key_hint FROM llm_profiles WHERE id=$1`, id).Scan(&hint); err != nil || hint != "ChatGPT sign-in · user@example.com" {
++		t.Fatalf("stored hint=%q err=%v", hint, err)
++	}
++	// The list never carries the blob, and labels the profile by account.
++	list, err := pg.ListProfiles()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, p := range list {
++		if p.ID != id {
++			continue
++		}
++		raw, _ := json.Marshal(llmProfileDTO(p))
++		if strings.Contains(string(raw), "access_token") || strings.Contains(string(raw), "refresh_token") {
++			t.Fatalf("profile list exposed the sign-in: %s", raw)
++		}
++		if !strings.Contains(string(raw), "ChatGPT sign-in · user@example.com") {
++			t.Fatalf("profile list lacks the account label: %s", raw)
++		}
++	}
++	// Stored sign-in for the model list and the connection test (form key empty).
++	_, models := call(t, s.pgListModels, map[string]any{"provider": "codex-chatgpt", "api_key": "", "profile_id": id})
++	if models["ok"] != true {
++		t.Fatalf("model list with the stored sign-in: %v", models)
++	}
++	_, test := call(t, s.testLLM, map[string]any{"provider": "codex-chatgpt", "model": "gpt-codex-test", "api_key": "", "profile_id": id})
++	if test["ok"] != true {
++		t.Fatalf("connection test with the stored sign-in: %v", test)
++	}
++	// Editing without a new sign-in keeps the stored one; switching the format away needs a key.
++	if code, _ := save(map[string]any{"id": id, "model": "gpt-codex-test", "api_key": ""}); code != 200 {
++		t.Fatalf("edit keeping the sign-in: HTTP %d", code)
++	}
++	if code, _ := call(t, s.pgSaveProfile, map[string]any{"id": id, "name": "t-codex-profile", "format": "openai", "model": "gpt-4o", "api_key": ""}); code != http.StatusBadRequest {
++		t.Fatalf("format switch without a key accepted: HTTP %d", code)
++	}
++	// The running provider: built like the engine builds it, it refreshes a
++	// revoked token and the rotated sign-in lands in the profile row.
++	f.mu.Lock()
++	delete(f.valid, f.pfx+"a1") // revoked ahead of its expiry
++	f.mu.Unlock()
++	loaded, err := pg.ProfileByID(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg, ok := s.profileConfig(loaded)
++	if !ok || cfg.CodexAuthID != agent.CodexProfileAuthID(id) {
++		t.Fatalf("profile config: ok=%v id=%q", ok, cfg.CodexAuthID)
++	}
++	cfg = s.guardModelConfig(cfg)
++	if cfg.CodexAuthSink == nil {
++		t.Fatal("the guarded provider has no sign-in sink")
++	}
++	prov, err := cfg.NewProvider()
++	if err != nil {
++		t.Fatal(err)
++	}
++	msg, _, _, err := prov.Complete(context.Background(), llm.CompletionRequest{System: []string{"You are a test."}, Messages: []llm.Message{llm.UserText("ping")}})
++	if err != nil || msg.Text() != "OK" {
++		t.Fatalf("provider call: %v %q", err, msg.Text())
++	}
++	refreshed, err := pg.ProfileByID(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a, err := agent.ParseCodexAuth(refreshed.APIKey)
++	if err != nil || a.RefreshToken != f.pfx+"r2" || a.AccessToken != f.pfx+"a2" {
++		t.Fatalf("refreshed sign-in not stored: %+v err=%v", a, err)
++	}
++	if err := pg.QueryRow(`SELECT api_key_hint FROM llm_profiles WHERE id=$1`, id).Scan(&hint); err != nil || hint != "ChatGPT sign-in · user@example.com" {
++		t.Fatalf("refresh changed the label: %q err=%v", hint, err)
++	}
++	// The stored blob is sealed at rest.
++	var raw string
++	if err := pg.QueryRow(`SELECT api_key FROM llm_profiles WHERE id=$1`, id).Scan(&raw); err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(raw, "refresh_token") || raw == refreshed.APIKey {
++		t.Fatalf("the sign-in is stored in plain text: %q", raw)
++	}
++}
+diff --git a/server/server.go b/server/server.go
+index 34baa9a..8b89688 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -802,6 +802,11 @@ func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
+ 	cfg.UserAgent = p.UserAgent
+ 	cfg.CustomHeaders = p.CustomHeaders
+ 	cfg.Options = p.Options
++	// A ChatGPT subscription profile shares its sign-in with every provider
++	// built from it; the identity names the profile row (see codex_login.go).
++	if cfg.Format == agent.FormatCodexChatGPT {
++		cfg.CodexAuthID = agent.CodexProfileAuthID(p.ID)
++	}
+ 	agent.ApplyOpenAIDefaults(&cfg)
+ 	// Ollama profiles run keyless (local server); the other formats need a key.
+ 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+@@ -1588,6 +1593,9 @@ func (s *Server) apiRoutes() *apiMux {
+ 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
+ 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
+ 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
++	// ChatGPT / Codex subscription sign-in (codex-chatgpt profiles); see codex_login.go.
++	s.handle(mux, "POST /api/llm/codex/login", perm.Authenticated, s.pgCodexLoginStart)
++	s.handle(mux, "POST /api/llm/codex/login/poll", perm.Authenticated, s.pgCodexLoginPoll)
+ 
+ 	// interception rule management
+ 	s.handle(mux, "GET /api/intercept/rules", perm.Authenticated, s.interceptListRules)
+@@ -2434,6 +2442,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
+ 	defer transport.CloseIdleConnections()
+ 	cfg.HTTPTransport = transport
+ 	cfg.RedirectPolicy = guard
++	// Testing a stored ChatGPT subscription profile uses (and refreshes) the
++	// same sign-in state as the running provider, and saves a refresh to it.
++	if cfg.Format == agent.FormatCodexChatGPT && req.ProfileID != nil {
++		cfg.CodexAuthID = agent.CodexProfileAuthID(*req.ProfileID)
++		s.attachCodexAuthSink(&cfg)
++	}
+ 	// Retry params do [not] go into the connection test: the test has a 30s hard timeout, and stacking the configured retry counts/long intervals on top
+ 	// would only turn a perfectly usable endpoint into a "timeout failure". The test asks "does this endpoint work at all"; retry pacing
+ 	// is a runtime concern.
+diff --git a/server/server_mgmt.go b/server/server_mgmt.go
+index 817543e..9a80d1a 100644
+--- a/server/server_mgmt.go
++++ b/server/server_mgmt.go
+@@ -2499,6 +2499,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
+ 				writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
+ 				return
+ 			}
++			if p.Format == codexFormat {
++				writeErr(w, 400, "sign in with ChatGPT again when changing the provider, base URL or proxy")
++				return
++			}
+ 			if stored.APIKey != "" {
+ 				writeErr(w, 400, "enter the API key when changing the provider, base URL or proxy; the saved key is only sent over the route it was saved for")
+ 				return
+@@ -2588,11 +2592,34 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 	}
++	codexHint := ""
++	if p.Format == codexFormat {
++		// The endpoint is fixed; the key is the ChatGPT sign-in from the form,
++		// or the stored one when the form is empty (SaveProfile keeps it).
++		p.BaseURL = agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy).BaseURL
++		key := p.APIKey
++		if key == "" && stored != nil && stored.Format == codexFormat {
++			key = stored.APIKey
++		}
++		if _, err := agent.ParseCodexAuth(key); err != nil {
++			writeErr(w, 400, err.Error())
++			return
++		}
++		if strings.TrimSpace(p.Model) == "" {
++			writeErr(w, 400, "enter a model ID or load the models of your ChatGPT plan")
++			return
++		}
++		codexHint = agent.CodexAuthHint(key)
++	}
+ 	id, err := pg.SaveProfile(&p)
+ 	if err != nil {
+ 		writeErr(w, 500, err.Error())
+ 		return
+ 	}
++	if codexHint != "" {
++		// Label the profile by its ChatGPT account, not by the tail of the blob.
++		_ = pg.SetLLMProfileKeyHint(id, codexHint)
++	}
+ 	// Even a standby edit can change the active failover chain.
+ 	writeJSON(w, 200, map[string]any{
+ 		"id":                      id,
+@@ -3143,6 +3170,7 @@ func (s *Server) guardModelConfig(cfg agent.Config) agent.Config {
+ 	transport.ResponseHeaderTimeout, _ = cfg.ResponseTimeouts()
+ 	cfg.HTTPTransport = &guardedModelTransport{guard: guard, base: transport, proxy: proxy, checkURL: checkURL}
+ 	cfg.RedirectPolicy = sameOriginModelRedirects{guard: guard}
++	s.attachCodexAuthSink(&cfg)
+ 	return cfg
+ }
+ 
+@@ -3251,6 +3279,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 	provider := strings.TrimSpace(req.Provider)
++	// A ChatGPT subscription lists its models with the account's sign-in rather
++	// than an API key, under the backend's own response shape.
++	if provider == codexFormat {
++		// The form may leave the base URL empty: the format always uses the
++		// same endpoint, so the stored sign-in is compared with that.
++		if apiKey == "" && storedProfile != nil &&
++			sameLLMRoute(provider, agent.CodexBackendURL(), req.Proxy, storedProfile.Format, storedProfile.BaseURL, storedProfile.Proxy) {
++			apiKey = storedProfile.APIKey
++		}
++		s.pgListCodexModels(w, r, apiKey, strings.TrimSpace(req.Proxy))
++		return
++	}
+ 	// Ollama serves its model list keyless on the local server: no key gate.
+ 	if apiKey == "" && provider != "ollama" {
+ 		msg := "no API Key provided"
+diff --git a/telemetry/genai.go b/telemetry/genai.go
+index 9ec0c73..51705a8 100644
+--- a/telemetry/genai.go
++++ b/telemetry/genai.go
+@@ -50,6 +50,8 @@ func ProviderName(f llm.Format) string {
+ 		return "openai"
+ 	case "bedrock-gateway":
+ 		return "aws.bedrock"
++	case "codex-chatgpt":
++		return "openai"
+ 	default:
+ 		return string(f)
+ 	}
+diff --git a/web/src/app/(main)/system/llm/_components/codex-sign-in.tsx b/web/src/app/(main)/system/llm/_components/codex-sign-in.tsx
+new file mode 100644
+index 0000000..574ac0e
+--- /dev/null
++++ b/web/src/app/(main)/system/llm/_components/codex-sign-in.tsx
+@@ -0,0 +1,199 @@
++"use client";
++
++import * as React from "react";
++
++import { CheckIcon, CopyIcon, ExternalLinkIcon, Loader2Icon } from "lucide-react";
++import { toast } from "sonner";
++
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { api } from "@/lib/api";
++
++// The subscription backend every codex-chatgpt profile talks to. Shown in the
++// form only: the server fixes the endpoint and ignores a typed base URL.
++export const CODEX_BACKEND_URL = "https://chatgpt.com/backend-api/codex";
++
++// Sign in with ChatGPT for a codex-chatgpt profile. It is a device login: OpenAI
++// issues a one-time code that is entered on OpenAI's sign-in page, and this
++// component polls until the sign-in completes. The result is handed to the form
++// as the profile's key — kept in memory only; the server seals it on save, like
++// an API key, and never sends it back.
++//
++// The labels are plain English on purpose: this add-on stays out of the locale
++// dictionaries so that it merges cleanly with upstream.
++type PendingLogin = { url: string; code: string; deviceAuthId: string; interval: number; expiresAt: number };
++
++export function CodexSignIn({
++  value,
++  hint,
++  proxy,
++  onChange,
++}: {
++  value: string; // the sign-in blob obtained in this form, "" when none
++  hint: string; // label of the stored sign-in when editing a saved profile
++  proxy: string;
++  onChange: (auth: string) => void;
++}) {
++  const [login, setLogin] = React.useState<PendingLogin | null>(null);
++  const [status, setStatus] = React.useState<"idle" | "starting" | "waiting" | "complete" | "error">("idle");
++  const [error, setError] = React.useState("");
++  const [signedInAs, setSignedInAs] = React.useState("");
++  const [copied, setCopied] = React.useState(false);
++
++  const stop = React.useCallback(() => setLogin(null), []);
++  React.useEffect(() => () => stop(), [stop]);
++
++  async function start() {
++    setStatus("starting");
++    setError("");
++    try {
++      const r = await api.codexLoginStart(proxy.trim());
++      if (!r.ok || !r.login_url || !r.user_code || !r.device_auth_id) {
++        throw new Error(r.error ?? "OpenAI did not start the sign-in");
++      }
++      const pending: PendingLogin = {
++        url: r.login_url,
++        code: r.user_code,
++        deviceAuthId: r.device_auth_id,
++        interval: Math.max(1, r.interval ?? 5),
++        expiresAt: Date.now() + Math.max(60, r.expires_in ?? 900) * 1000,
++      };
++      setLogin(pending);
++      setStatus("waiting");
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++      setStatus("error");
++    }
++  }
++
++  // One poll per interval while a login is pending. The effect owns the whole
++  // chain: each poll schedules the next, and unmounting or a state change
++  // cancels it.
++  React.useEffect(() => {
++    if (!login || status !== "waiting") return;
++    let cancelled = false;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    const fail = (message: string) => {
++      if (cancelled) return;
++      setError(message);
++      setStatus("error");
++      stop();
++    };
++    const poll = async () => {
++      if (Date.now() > login.expiresAt) {
++        fail("The sign-in timed out. Start it again and enter the new code.");
++        return;
++      }
++      try {
++        const r = await api.codexLoginPoll(login.deviceAuthId, login.code, proxy.trim());
++        if (cancelled) return;
++        if (!r.ok || r.status === "error") {
++          fail(r.error ?? "The sign-in failed");
++          return;
++        }
++        if (r.status === "complete" && r.auth) {
++          onChange(r.auth);
++          setSignedInAs(r.hint ?? "ChatGPT account");
++          setStatus("complete");
++          stop();
++          return;
++        }
++      } catch (e) {
++        fail(e instanceof Error ? e.message : String(e));
++        return;
++      }
++      timer = setTimeout(poll, login.interval * 1000);
++    };
++    timer = setTimeout(poll, login.interval * 1000);
++    return () => {
++      cancelled = true;
++      clearTimeout(timer);
++    };
++  }, [login, status, proxy, onChange, stop]);
++
++  async function copy() {
++    if (!login) return;
++    try {
++      await navigator.clipboard.writeText(login.code);
++      setCopied(true);
++      setTimeout(() => setCopied(false), 1500);
++    } catch {
++      toast.error("Could not copy the code; enter it manually.");
++    }
++  }
++
++  // Editing a saved profile: the form holds no blob, the server keeps the stored one.
++  const savedLabel = value ? signedInAs : hint;
++
++  if (status === "waiting" && login) {
++    return (
++      <div className="grid gap-2 rounded-md border p-3">
++        <p className="font-medium text-sm">Waiting for you to sign in…</p>
++        <ol className="list-decimal space-y-1 pl-5 text-muted-foreground text-xs">
++          <li>
++            Open{" "}
++            <a
++              href={login.url}
++              target="_blank"
++              rel="noreferrer noopener"
++              className="inline-flex items-center gap-1 underline"
++            >
++              OpenAI's sign-in page <ExternalLinkIcon className="size-3" />
++            </a>{" "}
++            and sign in with the ChatGPT account of your subscription.
++          </li>
++          <li>Enter this one-time code there:</li>
++        </ol>
++        <div className="flex gap-2">
++          <Input readOnly value={login.code} className="font-mono" aria-label="Sign-in code" />
++          <Button type="button" variant="outline" size="icon" onClick={copy} title="Copy code">
++            {copied ? <CheckIcon /> : <CopyIcon />}
++          </Button>
++          <Button
++            type="button"
++            variant="ghost"
++            onClick={() => {
++              stop();
++              setStatus("idle");
++            }}
++          >
++            Cancel
++          </Button>
++        </div>
++        <p className="text-muted-foreground text-xs">
++          This page checks every {login.interval} seconds. The code expires in 15 minutes.
++        </p>
++      </div>
++    );
++  }
++
++  return (
++    <div className="grid gap-2">
++      <p className="text-muted-foreground text-xs">
++        Uses your ChatGPT subscription (Plus, Pro, Business or Enterprise) through OpenAI's Codex service. No API key
++        and no per-token billing; the plan's usage limits apply.
++      </p>
++      <div className="flex flex-wrap items-center gap-2">
++        <Button type="button" variant="outline" onClick={start} disabled={status === "starting"}>
++          {status === "starting" ? <Loader2Icon className="animate-spin" /> : null}
++          {savedLabel ? "Sign in with a different account" : "Sign in with ChatGPT"}
++        </Button>
++        {value && (
++          <Button
++            type="button"
++            variant="ghost"
++            onClick={() => {
++              setSignedInAs("");
++              onChange("");
++            }}
++          >
++            Remove
++          </Button>
++        )}
++      </div>
++      {value && <p className="text-xs">Signed in: {savedLabel}. Save the profile to keep this sign-in.</p>}
++      {!value && hint && <p className="text-xs">Saved sign-in: {hint}. Leave it as is to keep it.</p>}
++      {status === "error" && <p className="text-destructive text-xs">{error}</p>}
++    </div>
++  );
++}
+diff --git a/web/src/app/(main)/system/llm/_state/codex-subscription.test.mjs b/web/src/app/(main)/system/llm/_state/codex-subscription.test.mjs
+new file mode 100644
+index 0000000..a90185d
+--- /dev/null
++++ b/web/src/app/(main)/system/llm/_state/codex-subscription.test.mjs
+@@ -0,0 +1,60 @@
++import { catalogNeedsBaseUrl, MODEL_CATALOG } from "./model-catalog.ts";
++import { createProfileSheetState, profileAffinityModes, profileSheetReducer } from "./profile-sheet.reducer.ts";
++import assert from "node:assert/strict";
++import test from "node:test";
++
++// The "ChatGPT / Codex subscription" format (codex-chatgpt) talks to a fixed
++// endpoint with a ChatGPT sign-in, so the form must neither ask for a base URL
++// nor let a catalogue pick reroute it to another provider.
++
++const form = {
++  name: "",
++  format: "codex-chatgpt",
++  model: "",
++  baseUrl: "",
++  proxy: "",
++  apiKey: "",
++  rps: "0",
++  rpm: "0",
++  cw: "0",
++  contextMode: "detect",
++  thinkingType: "__unset__",
++  effort: "__unset__",
++  priority: "0",
++  poolExclude: false,
++  streaming: true,
++  maxTokens: "0",
++  maxTokensField: "__unset__",
++  requestTimeout: "0",
++  ...profileAffinityModes(),
++  sessionHeaderKey: "",
++  userAgent: "",
++  customHeaders: "",
++  clearCustomHeaders: false,
++  retry: {},
++};
++
++test("a ChatGPT subscription profile needs no base URL", () => {
++  assert.equal(catalogNeedsBaseUrl({ catalogFormat: undefined, format: "codex-chatgpt" }), false);
++  // A catalogue model picked in that form does not change that either.
++  assert.equal(catalogNeedsBaseUrl({ catalogFormat: "compatible", format: "codex-chatgpt" }), false);
++});
++
++test("picking a catalogue model keeps the subscription format", () => {
++  const preset = MODEL_CATALOG.find((p) => p.format === "compatible");
++  const state = [{ type: "catalogPicked", isNew: true, preset }].reduce(
++    profileSheetReducer,
++    createProfileSheetState(form, ""),
++  );
++  assert.equal(state.form.format, "codex-chatgpt");
++  assert.equal(Boolean(state.form.compatPreset), false);
++  assert.equal(state.form.model, preset.id);
++});
++
++test("a sign-in blob is held in the form's key field and sent as the profile key", () => {
++  let state = createProfileSheetState(form, "");
++  state = profileSheetReducer(state, { type: "formFieldChanged", patch: { apiKey: '{"auth_mode":"chatgpt"}' } });
++  assert.equal(state.form.apiKey, '{"auth_mode":"chatgpt"}');
++  state = profileSheetReducer(state, { type: "formFieldChanged", patch: { apiKey: "" } });
++  assert.equal(state.form.apiKey, "");
++});
+diff --git a/web/src/app/(main)/system/llm/_state/model-catalog.ts b/web/src/app/(main)/system/llm/_state/model-catalog.ts
+index 1c487a6..4703d23 100644
+--- a/web/src/app/(main)/system/llm/_state/model-catalog.ts
++++ b/web/src/app/(main)/system/llm/_state/model-catalog.ts
+@@ -114,7 +114,7 @@ export function contextLabel(k: number) {
+ // A preset must not accidentally send a third-party key to the native API
+ // implied by a blank base URL. Explicit gateways keep their chosen protocol.
+ export function catalogNeedsBaseUrl({ catalogFormat, format }: Pick<ProfileForm, "catalogFormat" | "format">) {
+-  if (!catalogFormat || format === "ollama" || format === "bedrock-gateway") return false;
++  if (!catalogFormat || format === "ollama" || format === "bedrock-gateway" || format === "codex-chatgpt") return false;
+   return catalogFormat === "compatible" || (catalogFormat === "anthropic") !== (format === "anthropic");
+ }
+ 
+diff --git a/web/src/app/(main)/system/llm/_state/profile-sheet.reducer.ts b/web/src/app/(main)/system/llm/_state/profile-sheet.reducer.ts
+index 7000933..453f04f 100644
+--- a/web/src/app/(main)/system/llm/_state/profile-sheet.reducer.ts
++++ b/web/src/app/(main)/system/llm/_state/profile-sheet.reducer.ts
+@@ -32,7 +32,13 @@ export function profileAffinityModes(
+ 
+ // LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
+ // keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
+-export type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock-gateway";
++export type ProfileFormat =
++  | "anthropic"
++  | "openai"
++  | "openai-responses"
++  | "ollama"
++  | "bedrock-gateway"
++  | "codex-chatgpt";
+ 
+ export type ProfileForm = {
+   name: string;
+@@ -172,7 +178,8 @@ export function profileSheetReducer(state: ProfileSheetState, action: ProfileShe
+       const { form } = state;
+       const { id, format } = action.preset;
+       // Never reroute a configured endpoint or a credential when choosing a model.
+-      const separateDeployment = form.format === "ollama" || form.format === "bedrock-gateway";
++      const separateDeployment =
++        form.format === "ollama" || form.format === "bedrock-gateway" || form.format === "codex-chatgpt";
+       const setFormat =
+         action.isNew && !form.baseUrl.trim() && !form.apiKey && !form.customHeaders && !separateDeployment;
+       const compatible = format === "compatible";
+diff --git a/web/src/app/(main)/system/llm/page.tsx b/web/src/app/(main)/system/llm/page.tsx
+index 066856a..ec427cb 100644
+--- a/web/src/app/(main)/system/llm/page.tsx
++++ b/web/src/app/(main)/system/llm/page.tsx
+@@ -46,6 +46,7 @@ import type { LLMPoolMember, LLMPoolStatus, LLMProfile } from "@/lib/types";
+ import { cn } from "@/lib/utils";
+ 
+ import { CachePolicyPreview } from "./_components/cache-policy-preview";
++import { CODEX_BACKEND_URL, CodexSignIn } from "./_components/codex-sign-in";
+ import { ModelCatalog, ProfileWindowHint } from "./_components/model-catalog";
+ import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
+ import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
+@@ -368,7 +369,8 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
+       profile?.format === "openai" ||
+       profile?.format === "openai-responses" ||
+       profile?.format === "ollama" ||
+-      profile?.format === "bedrock-gateway"
++      profile?.format === "bedrock-gateway" ||
++      profile?.format === "codex-chatgpt"
+         ? profile.format
+         : "anthropic",
+     // UI-only preset, never stored: re-derived from the saved base URL when a profile reopens.
+@@ -694,6 +696,10 @@ function ProfileSheet({
+       toast.error(t("A custom endpoint needs a base URL"));
+       return;
+     }
++    if (format === "codex-chatgpt" && !apiKey && !keyHint) {
++      toast.error("Sign in with ChatGPT before saving");
++      return;
++    }
+     if (saveDisabled) return;
+     const requestExtraBody = extraBodyForRequest();
+     if (requestExtraBody === null) return;
+@@ -703,7 +709,8 @@ function ProfileSheet({
+       name: name.trim(),
+       format,
+       model: model.trim(),
+-      base_url: baseUrl.trim(),
++      // The subscription endpoint is fixed server-side; the form sends no base URL for it.
++      base_url: format === "codex-chatgpt" ? "" : baseUrl.trim(),
+       proxy: proxy.trim(),
+       api_key: apiKey,
+       rate_per_second: Number(rps) || 0,
+@@ -739,6 +746,10 @@ function ProfileSheet({
+   let keyLabel = "API Key";
+   let basePlaceholder = format === "anthropic" ? "https://<host>" : "https://api.openai.com/v1";
+   let baseLabel = needsBaseUrl ? t("Base URL (required)") : t("Base URL (optional)");
++  if (format === "codex-chatgpt") baseLabel = "Endpoint (fixed)";
++  let modelPlaceholder = "claude-opus-4-8";
++  if (format === "ollama") modelPlaceholder = "llama3.2";
++  if (format === "codex-chatgpt") modelPlaceholder = "Load models, or enter a Codex model ID";
+   if (format === "ollama") {
+     keyPlaceholder = t("optional — a local Ollama server runs keyless");
+     keyLabel = t("API Key (optional for Ollama)");
+@@ -889,7 +900,10 @@ function ProfileSheet({
+               </SelectTrigger>
+               <SelectContent>
+                 <SelectItem value="auto">{t("Automatic")}</SelectItem>
+-                <SelectItem value="session" disabled={format === "anthropic" || format === "bedrock-gateway"}>
++                <SelectItem
++                  value="session"
++                  disabled={format === "anthropic" || format === "bedrock-gateway" || format === "codex-chatgpt"}
++                >
+                   {t("Use session key")}
+                 </SelectItem>
+                 <SelectItem value="off">{t("Off")}</SelectItem>
+@@ -1260,6 +1274,7 @@ function ProfileSheet({
+                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
+                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
+                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
++                  <SelectItem value="codex-chatgpt">ChatGPT / Codex subscription</SelectItem>
+                 </SelectContent>
+               </Select>
+             </div>
+@@ -1271,7 +1286,7 @@ function ProfileSheet({
+               <Input
+                 id="p-model"
+                 className="font-mono"
+-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
++                placeholder={modelPlaceholder}
+                 value={model}
+                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { model: e.target.value } })}
+               />
+@@ -1340,7 +1355,8 @@ function ProfileSheet({
+               id="p-base-url"
+               className="font-mono"
+               placeholder={basePlaceholder}
+-              value={baseUrl}
++              value={format === "codex-chatgpt" ? CODEX_BACKEND_URL : baseUrl}
++              disabled={format === "codex-chatgpt"}
+               onChange={(e) => dispatch({ type: "formFieldChanged", patch: { baseUrl: e.target.value } })}
+             />
+             {(() => {
+@@ -1367,23 +1383,36 @@ function ProfileSheet({
+             )}
+           </div>
+ 
+-          <div className="grid gap-2">
+-            <Label htmlFor="p-api-key">{keyLabel}</Label>
+-            <Input
+-              id="p-api-key"
+-              type="password"
+-              placeholder={keyPlaceholder}
+-              value={apiKey}
+-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
+-              // A masked field with no autocomplete hint looks like this site's
+-              // login password: password managers fill it and Save persists the
+-              // wrong secret over the stored key. new-password keeps them out.
+-              autoComplete="new-password"
+-              spellCheck={false}
+-              data-1p-ignore="true"
+-              data-lpignore="true"
+-            />
+-          </div>
++          {format === "codex-chatgpt" ? (
++            // A ChatGPT subscription has no API key: the sign-in below takes its place.
++            <div className="grid gap-2">
++              <Label htmlFor="p-api-key">ChatGPT sign-in</Label>
++              <CodexSignIn
++                value={apiKey}
++                hint={keyHint}
++                proxy={proxy}
++                onChange={(auth) => dispatch({ type: "formFieldChanged", patch: { apiKey: auth } })}
++              />
++            </div>
++          ) : (
++            <div className="grid gap-2">
++              <Label htmlFor="p-api-key">{keyLabel}</Label>
++              <Input
++                id="p-api-key"
++                type="password"
++                placeholder={keyPlaceholder}
++                value={apiKey}
++                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
++                // A masked field with no autocomplete hint looks like this site's
++                // login password: password managers fill it and Save persists the
++                // wrong secret over the stored key. new-password keeps them out.
++                autoComplete="new-password"
++                spellCheck={false}
++                data-1p-ignore="true"
++                data-lpignore="true"
++              />
++            </div>
++          )}
+ 
+           {advancedSettings}
+         </div>
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index e6a0170..5b46044 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -1605,6 +1605,22 @@ export const api = {
+   // Global retry policy (count + interval for each of the five layers). All zeros = built-in defaults everywhere.
+   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
+   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
++  // ChatGPT / Codex subscription sign-in (codex-chatgpt profiles): a device login the browser polls until complete.
++  codexLoginStart: (proxy = "") =>
++    post<{
++      ok: boolean;
++      error?: string;
++      login_url?: string;
++      user_code?: string;
++      device_auth_id?: string;
++      interval?: number;
++      expires_in?: number;
++    }>("/llm/codex/login", { proxy }),
++  codexLoginPoll: (device_auth_id: string, user_code: string, proxy = "") =>
++    post<{ ok: boolean; status?: "pending" | "complete" | "error"; error?: string; auth?: string; hint?: string }>(
++      "/llm/codex/login/poll",
++      { device_auth_id, user_code, proxy },
++    ),
+   fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
+     post<{ ok: boolean; error?: string; models?: string[]; limits?: Record<string, LLMModelLimits> }>("/llm/models", {
+       provider,
+diff --git a/web/src/lib/types.ts b/web/src/lib/types.ts
+index 08a722d..70a5c20 100644
+--- a/web/src/lib/types.ts
++++ b/web/src/lib/types.ts
+@@ -1331,7 +1331,7 @@ export interface LLMModelLimits {
+ export interface LLMProfile {
+   id: string;
+   name: string;
+-  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway";
++  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway" | "codex-chatgpt";
+   base_url?: string;
+   proxy?: string;
+   model: string;
+-- 
+2.47.3
+

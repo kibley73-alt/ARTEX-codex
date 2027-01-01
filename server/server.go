@@ -802,6 +802,11 @@ func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	cfg.CustomHeaders = p.CustomHeaders
 	cfg.Options = p.Options
+	// A ChatGPT subscription profile shares its sign-in with every provider
+	// built from it; the identity names the profile row (see codex_login.go).
+	if cfg.Format == agent.FormatCodexChatGPT {
+		cfg.CodexAuthID = agent.CodexProfileAuthID(p.ID)
+	}
 	agent.ApplyOpenAIDefaults(&cfg)
 	// Ollama profiles run keyless (local server); the other formats need a key.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
@@ -1588,6 +1593,9 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
+	// ChatGPT / Codex subscription sign-in (codex-chatgpt profiles); see codex_login.go.
+	s.handle(mux, "POST /api/llm/codex/login", perm.Authenticated, s.pgCodexLoginStart)
+	s.handle(mux, "POST /api/llm/codex/login/poll", perm.Authenticated, s.pgCodexLoginPoll)
 
 	// interception rule management
 	s.handle(mux, "GET /api/intercept/rules", perm.Authenticated, s.interceptListRules)
@@ -2434,6 +2442,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	defer transport.CloseIdleConnections()
 	cfg.HTTPTransport = transport
 	cfg.RedirectPolicy = guard
+	// Testing a stored ChatGPT subscription profile uses (and refreshes) the
+	// same sign-in state as the running provider, and saves a refresh to it.
+	if cfg.Format == agent.FormatCodexChatGPT && req.ProfileID != nil {
+		cfg.CodexAuthID = agent.CodexProfileAuthID(*req.ProfileID)
+		s.attachCodexAuthSink(&cfg)
+	}
 	// Retry params do [not] go into the connection test: the test has a 30s hard timeout, and stacking the configured retry counts/long intervals on top
 	// would only turn a perfectly usable endpoint into a "timeout failure". The test asks "does this endpoint work at all"; retry pacing
 	// is a runtime concern.

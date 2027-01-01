@@ -1605,6 +1605,22 @@ export const api = {
   // Global retry policy (count + interval for each of the five layers). All zeros = built-in defaults everywhere.
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
+  // ChatGPT / Codex subscription sign-in (codex-chatgpt profiles): a device login the browser polls until complete.
+  codexLoginStart: (proxy = "") =>
+    post<{
+      ok: boolean;
+      error?: string;
+      login_url?: string;
+      user_code?: string;
+      device_auth_id?: string;
+      interval?: number;
+      expires_in?: number;
+    }>("/llm/codex/login", { proxy }),
+  codexLoginPoll: (device_auth_id: string, user_code: string, proxy = "") =>
+    post<{ ok: boolean; status?: "pending" | "complete" | "error"; error?: string; auth?: string; hint?: string }>(
+      "/llm/codex/login/poll",
+      { device_auth_id, user_code, proxy },
+    ),
   fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
     post<{ ok: boolean; error?: string; models?: string[]; limits?: Record<string, LLMModelLimits> }>("/llm/models", {
       provider,

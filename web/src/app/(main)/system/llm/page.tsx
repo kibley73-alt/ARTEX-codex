@@ -46,6 +46,7 @@ import type { LLMPoolMember, LLMPoolStatus, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { CachePolicyPreview } from "./_components/cache-policy-preview";
+import { CODEX_BACKEND_URL, CodexSignIn } from "./_components/codex-sign-in";
 import { ModelCatalog, ProfileWindowHint } from "./_components/model-catalog";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
@@ -368,7 +369,8 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
       profile?.format === "openai" ||
       profile?.format === "openai-responses" ||
       profile?.format === "ollama" ||
-      profile?.format === "bedrock-gateway"
+      profile?.format === "bedrock-gateway" ||
+      profile?.format === "codex-chatgpt"
         ? profile.format
         : "anthropic",
     // UI-only preset, never stored: re-derived from the saved base URL when a profile reopens.
@@ -694,6 +696,10 @@ function ProfileSheet({
       toast.error(t("A custom endpoint needs a base URL"));
       return;
     }
+    if (format === "codex-chatgpt" && !apiKey && !keyHint) {
+      toast.error("Sign in with ChatGPT before saving");
+      return;
+    }
     if (saveDisabled) return;
     const requestExtraBody = extraBodyForRequest();
     if (requestExtraBody === null) return;
@@ -703,7 +709,8 @@ function ProfileSheet({
       name: name.trim(),
       format,
       model: model.trim(),
-      base_url: baseUrl.trim(),
+      // The subscription endpoint is fixed server-side; the form sends no base URL for it.
+      base_url: format === "codex-chatgpt" ? "" : baseUrl.trim(),
       proxy: proxy.trim(),
       api_key: apiKey,
       rate_per_second: Number(rps) || 0,
@@ -739,6 +746,10 @@ function ProfileSheet({
   let keyLabel = "API Key";
   let basePlaceholder = format === "anthropic" ? "https://<host>" : "https://api.openai.com/v1";
   let baseLabel = needsBaseUrl ? t("Base URL (required)") : t("Base URL (optional)");
+  if (format === "codex-chatgpt") baseLabel = "Endpoint (fixed)";
+  let modelPlaceholder = "claude-opus-4-8";
+  if (format === "ollama") modelPlaceholder = "llama3.2";
+  if (format === "codex-chatgpt") modelPlaceholder = "Load models, or enter a Codex model ID";
   if (format === "ollama") {
     keyPlaceholder = t("optional — a local Ollama server runs keyless");
     keyLabel = t("API Key (optional for Ollama)");
@@ -889,7 +900,10 @@ function ProfileSheet({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="auto">{t("Automatic")}</SelectItem>
-                <SelectItem value="session" disabled={format === "anthropic" || format === "bedrock-gateway"}>
+                <SelectItem
+                  value="session"
+                  disabled={format === "anthropic" || format === "bedrock-gateway" || format === "codex-chatgpt"}
+                >
                   {t("Use session key")}
                 </SelectItem>
                 <SelectItem value="off">{t("Off")}</SelectItem>
@@ -1260,6 +1274,7 @@ function ProfileSheet({
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                  <SelectItem value="codex-chatgpt">ChatGPT / Codex subscription</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -1271,7 +1286,7 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                placeholder={modelPlaceholder}
                 value={model}
                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { model: e.target.value } })}
               />
@@ -1340,7 +1355,8 @@ function ProfileSheet({
               id="p-base-url"
               className="font-mono"
               placeholder={basePlaceholder}
-              value={baseUrl}
+              value={format === "codex-chatgpt" ? CODEX_BACKEND_URL : baseUrl}
+              disabled={format === "codex-chatgpt"}
               onChange={(e) => dispatch({ type: "formFieldChanged", patch: { baseUrl: e.target.value } })}
             />
             {(() => {
@@ -1367,23 +1383,36 @@ function ProfileSheet({
             )}
           </div>
 
-          <div className="grid gap-2">
-            <Label htmlFor="p-api-key">{keyLabel}</Label>
-            <Input
-              id="p-api-key"
-              type="password"
-              placeholder={keyPlaceholder}
-              value={apiKey}
-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
-              // A masked field with no autocomplete hint looks like this site's
-              // login password: password managers fill it and Save persists the
-              // wrong secret over the stored key. new-password keeps them out.
-              autoComplete="new-password"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-            />
-          </div>
+          {format === "codex-chatgpt" ? (
+            // A ChatGPT subscription has no API key: the sign-in below takes its place.
+            <div className="grid gap-2">
+              <Label htmlFor="p-api-key">ChatGPT sign-in</Label>
+              <CodexSignIn
+                value={apiKey}
+                hint={keyHint}
+                proxy={proxy}
+                onChange={(auth) => dispatch({ type: "formFieldChanged", patch: { apiKey: auth } })}
+              />
+            </div>
+          ) : (
+            <div className="grid gap-2">
+              <Label htmlFor="p-api-key">{keyLabel}</Label>
+              <Input
+                id="p-api-key"
+                type="password"
+                placeholder={keyPlaceholder}
+                value={apiKey}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
+                // A masked field with no autocomplete hint looks like this site's
+                // login password: password managers fill it and Save persists the
+                // wrong secret over the stored key. new-password keeps them out.
+                autoComplete="new-password"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+              />
+            </div>
+          )}
 
           {advancedSettings}
         </div>
